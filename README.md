@@ -98,7 +98,7 @@ python3 scripts/extract_xmb_resources.py
 │   │   ├── XMBSplineSimulator.swift           # Бикубический B-Spline + порты ffd_shader0..3
 │   │   └── XMBParticleSystem.swift            # Физика и кватернионы частиц из particles.elf / PARTICLES.mnu
 │   ├── Shaders/
-│   │   └── XMBShaders.metal                   # Metal-шейдеры фона, шелковых волн, боке-частиц и HDR
+│   │   └── XMBShaders.msl                     # Metal-шейдеры фона, шелковых волн, боке-частиц и HDR
 │   ├── UI/
 │   │   └── XMBSettingsView.swift              # Панель настроек на SwiftUI
 │   └── Resources/                             # Извлеченные текстуры и presets.json из lines.qrc

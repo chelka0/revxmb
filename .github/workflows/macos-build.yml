@@ -81,7 +81,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent OSXMB.app OSXMB-macOS-universal.zip
           ls -lh OSXMB-macOS-universal.zip
 
-      - name: Publish GitHub Pre-Release Asset (OSXMB-macOS-universal.zip)
+      - name: Publish GitHub Pre-Release Asset & Commit Built Bundle to Branch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -93,6 +93,19 @@ jobs:
               --prerelease \
               --title "OSXMB macOS Universal Build" \
               --notes "Automated Universal2 (Apple Silicon arm64 + Intel x86_64) build of OSXMB.app from commit ${{ github.sha }}."
+          fi
+
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            mkdir -p release
+            cp dist/OSXMB-macOS-universal.zip release/OSXMB-macOS-universal.zip
+            shasum -a 256 release/OSXMB-macOS-universal.zip > release/OSXMB-macOS-universal.zip.sha256
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f release/OSXMB-macOS-universal.zip release/OSXMB-macOS-universal.zip.sha256
+            if ! git diff --cached --quiet; then
+              git commit -m "Update compiled Universal2 OSXMB.app bundle [skip ci]"
+              git push origin "HEAD:${{ github.ref_name }}"
+            fi
           fi
 
       - name: Upload Actions Artifact
