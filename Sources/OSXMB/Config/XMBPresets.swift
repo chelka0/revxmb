@@ -255,14 +255,26 @@ public struct XMBResolvedParams {
 }
 
 public final class XMBResourceLocator {
-    public static func resourcesDirectory() -> URL? {
-        // 1. SwiftPM Bundle.module (when built via `swift build` / `swift run`)
-        #if SWIFT_PACKAGE
-        if let url = Bundle.module.url(forResource: "Resources", withExtension: nil) {
-            return url
+    private static func swiftPMBundle() -> Bundle? {
+        let bundleName = "OSXMB_OSXMB.bundle"
+        var candidates: [URL] = []
+        if let resURL = Bundle.main.resourceURL {
+            candidates.append(resURL.appendingPathComponent(bundleName))
         }
-        #endif
-        // 2. App Bundle Resources/Resources or Resources/
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent(bundleName))
+        if let execURL = Bundle.main.executableURL?.deletingLastPathComponent() {
+            candidates.append(execURL.appendingPathComponent(bundleName))
+        }
+        for url in candidates {
+            if let bundle = Bundle(url: url) {
+                return bundle
+            }
+        }
+        return nil
+    }
+
+    public static func resourcesDirectory() -> URL? {
+        // 1. App Bundle Contents/Resources/Resources or Contents/Resources
         if let resURL = Bundle.main.resourceURL {
             let nested = resURL.appendingPathComponent("Resources")
             if FileManager.default.fileExists(atPath: nested.appendingPathComponent("presets.json").path) {
@@ -271,6 +283,12 @@ public final class XMBResourceLocator {
             if FileManager.default.fileExists(atPath: resURL.appendingPathComponent("presets.json").path) {
                 return resURL
             }
+        }
+        // 2. SwiftPM OSXMB_OSXMB.bundle (when run directly via `swift run` without .app packaging)
+        if let spmBundle = swiftPMBundle(),
+           let url = spmBundle.url(forResource: "Resources", withExtension: nil),
+           FileManager.default.fileExists(atPath: url.appendingPathComponent("presets.json").path) {
+            return url
         }
         // 3. Relative to working directory during development
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -282,21 +300,31 @@ public final class XMBResourceLocator {
     }
 
     public static func shaderSourceURL() -> URL? {
-        #if SWIFT_PACKAGE
-        if let url = Bundle.module.url(forResource: "XMBShaders", withExtension: "metal") {
-            return url
-        }
-        #endif
+        // 1. App Bundle Contents/Resources/XMBShaders.msl (or .metal)
         if let resURL = Bundle.main.resourceURL {
-            let direct = resURL.appendingPathComponent("XMBShaders.metal")
-            if FileManager.default.fileExists(atPath: direct.path) {
-                return direct
+            for name in ["XMBShaders.msl", "XMBShaders.metal"] {
+                let direct = resURL.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: direct.path) {
+                    return direct
+                }
             }
         }
-        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("Sources/OSXMB/Shaders/XMBShaders.metal")
-        if FileManager.default.fileExists(atPath: cwd.path) {
-            return cwd
+        // 2. SwiftPM OSXMB_OSXMB.bundle
+        if let spmBundle = swiftPMBundle() {
+            if let url = spmBundle.url(forResource: "XMBShaders", withExtension: "msl") {
+                return url
+            }
+            if let url = spmBundle.url(forResource: "XMBShaders", withExtension: "metal") {
+                return url
+            }
+        }
+        // 3. Relative to working directory during development
+        for rel in ["Sources/OSXMB/Shaders/XMBShaders.msl", "Sources/OSXMB/Shaders/XMBShaders.metal"] {
+            let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent(rel)
+            if FileManager.default.fileExists(atPath: cwd.path) {
+                return cwd
+            }
         }
         return nil
     }

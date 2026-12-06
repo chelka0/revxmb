@@ -28,6 +28,42 @@ jobs:
           set -o pipefail
           ./scripts/build_app.sh --universal 2>&1 | tee build.log
           file dist/OSXMB.app/Contents/MacOS/OSXMB | tee -a build.log
+          lipo -info dist/OSXMB.app/Contents/MacOS/OSXMB | tee -a build.log
+          ls -lh dist/OSXMB.app/Contents/MacOS/OSXMB dist/OSXMB.app/Contents/Resources/ | tee -a build.log
+
+      - name: Validate Metal Shader Syntax & Bundle Integrity
+        run: |
+          set -o pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          app = Path("dist/OSXMB.app/Contents")
+          assert (app / "MacOS/OSXMB").is_file(), "Missing binary"
+          assert (app / "Info.plist").is_file(), "Missing Info.plist"
+          assert (app / "Resources/XMBShaders.msl").is_file(), "Missing XMBShaders.msl"
+          presets = json.loads((app / "Resources/Resources/presets.json").read_text())
+          assert len(presets["overrides"]) == 17, "Expected 17 PS3 overrides"
+          pngs = list((app / "Resources/Resources/textures").rglob("*.png"))
+          assert len(pngs) == 33, f"Expected 33 PNG textures, got {len(pngs)}"
+          print(f"Verified OSXMB.app bundle: binary + Info.plist + XMBShaders.msl + 17 presets + {len(pngs)} PNG textures.")
+          PY
+          swift - <<'SWIFT' 2>&1 | tee -a build.log
+          import Foundation
+          import Metal
+          let src = try String(contentsOfFile: "dist/OSXMB.app/Contents/Resources/XMBShaders.msl", encoding: .utf8)
+          if let dev = MTLCreateSystemDefaultDevice() {
+              let lib = try dev.makeLibrary(source: src, options: nil)
+              let expected = ["fs_quad_vertex", "background_fragment", "wave_vertex", "wave_fragment", "particle_vertex", "particle_fragment", "glare_extract_fragment", "gaussian_blur_fragment", "composite_tonemap_fragment"]
+              for fn in expected {
+                  guard lib.makeFunction(name: fn) != nil else {
+                      fatalError("Missing Metal shader function: \(fn)")
+                  }
+              }
+              print("Successfully compiled XMBShaders.msl on \(dev.name) and verified all \(expected.count) Metal entry points!")
+          } else {
+              print("Headless VM without Metal GPU device; skipping runtime MTLDevice check.")
+          }
+          SWIFT
 
       - name: Emit compiler diagnostics on failure
         if: failure()

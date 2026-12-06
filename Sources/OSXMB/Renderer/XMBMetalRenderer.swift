@@ -116,17 +116,21 @@ public final class XMBSharedGPUCore {
         self.device = dev
         self.commandQueue = queue
 
-        // Compile Metal shaders from default library or runtime source file (`XMBShaders.metal`)
+        // Compile Metal shaders from default library or runtime source file (`XMBShaders.msl`)
         let library: MTLLibrary
         if let defaultLib = dev.makeDefaultLibrary(),
            defaultLib.makeFunction(name: "wave_vertex") != nil {
             library = defaultLib
         } else if let shaderURL = XMBResourceLocator.shaderSourceURL(),
-                  let source = try? String(contentsOf: shaderURL, encoding: .utf8),
-                  let compiled = try? dev.makeLibrary(source: source, options: nil) {
-            library = compiled
+                  let source = try? String(contentsOf: shaderURL, encoding: .utf8) {
+            do {
+                library = try dev.makeLibrary(source: source, options: nil)
+            } catch {
+                NSLog("[OSXMB] Failed to compile Metal shader source (\(shaderURL.path)): \(error)")
+                return nil
+            }
         } else {
-            NSLog("[OSXMB] Failed to load or compile XMBShaders.metal")
+            NSLog("[OSXMB] Failed to locate Metal shader source XMBShaders.msl")
             return nil
         }
 

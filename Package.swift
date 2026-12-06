@@ -15,7 +15,7 @@ let package = Package(
             path: "Sources/OSXMB",
             resources: [
                 .copy("Resources"),
-                .copy("Shaders/XMBShaders.metal")
+                .copy("Shaders/XMBShaders.msl")
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),

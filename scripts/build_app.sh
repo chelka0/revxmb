@@ -50,21 +50,21 @@ chmod +x "$MACOS_DIR/$APP_NAME"
 
 # Copy PS3 resources & Metal shader source
 cp -R "$ROOT_DIR/Sources/OSXMB/Resources" "$RESOURCES_DIR/Resources"
-cp "$ROOT_DIR/Sources/OSXMB/Shaders/XMBShaders.metal" "$RESOURCES_DIR/XMBShaders.metal"
+cp "$ROOT_DIR/Sources/OSXMB/Shaders/XMBShaders.msl" "$RESOURCES_DIR/XMBShaders.msl"
 
 # Optional: precompile Metal shader library into default.metallib if Metal toolchain is installed
 if xcrun -sdk macosx metal -v >/dev/null 2>&1; then
-    echo "==> Precompiling XMBShaders.metal -> default.metallib..."
+    echo "==> Precompiling XMBShaders.msl -> default.metallib..."
     TMP_AIR="$(mktemp -t xmb_shaders).air"
-    if xcrun -sdk macosx metal -c "$ROOT_DIR/Sources/OSXMB/Shaders/XMBShaders.metal" -o "$TMP_AIR" && \
+    if xcrun -sdk macosx metal -x metal -c "$ROOT_DIR/Sources/OSXMB/Shaders/XMBShaders.msl" -o "$TMP_AIR" && \
        xcrun -sdk macosx metallib "$TMP_AIR" -o "$RESOURCES_DIR/default.metallib"; then
         echo "    Precompiled default.metallib successfully."
     else
-        echo "    Metal precompilation skipped (will compile XMBShaders.metal at runtime)."
+        echo "    Metal precompilation skipped (will compile XMBShaders.msl at runtime)."
     fi
     rm -f "$TMP_AIR"
 else
-    echo "==> Metal CLI toolchain not present; XMBShaders.metal will compile at runtime via MTLDevice.makeLibrary(source:)."
+    echo "==> Metal CLI toolchain not present; XMBShaders.msl will compile at runtime via MTLDevice.makeLibrary(source:)."
 fi
 
 # 4. Write Info.plist (LSUIElement = true so it runs cleanly in Menu Bar without Dock clutter)
