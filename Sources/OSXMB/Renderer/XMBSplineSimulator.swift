@@ -200,10 +200,10 @@ public final class XMBSplineSimulator {
             let (w, dw) = Self.evalBSplineBasisAndDeriv(f, scaleDeriv: Float(patchesV))
             vs.append(SplineSample1D(patch: p, w: w, dw: dw))
             // Wide, velvety Gaussian/cosine feathering across V so outer top/bottom ribbon borders
-            // dissolve imperceptibly into the sky just like the original PS3 XMB reference!
+            // dissolve smoothly into the sky without razor-thin outer boundary lines!
             let symV = 1.0 - abs(2.0 * t - 1.0) // 0 at v=0,1 -> 1 at v=0.5
-            let borderFeather = Self.smootherStep(edge0: 0.0, edge1: 0.42, x: symV)
-            let bell = powf(max(sinf(t * .pi), 0.0), 2.15)
+            let borderFeather = Self.smootherStep(edge0: 0.0, edge1: 0.50, x: symV)
+            let bell = powf(max(sinf(t * .pi), 0.0), 2.45)
             vEdges.append(borderFeather * bell)
         }
         self.vSamples = vs
