@@ -386,9 +386,9 @@ fragment float4 wave_fragment(
 
     float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55);
     float vEdge = saturate(in.tex1.w);
-    float body = 0.024 * pow(1.0 - absEdotN, 1.15) * mix(0.84, 1.16, stripe);
-    float rim = u.fresnel * pow(fl.b, 1.35) * 0.42;
-    float caustic = u.brightness * fl.r * 0.18;
+    float body = 0.018 * pow(1.0 - absEdotN, 1.25) * mix(0.84, 1.16, stripe);
+    float rim = u.fresnel * pow(fl.b, 1.42) * 0.35;
+    float caustic = u.brightness * fl.r * 0.155;
 
     float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
 
