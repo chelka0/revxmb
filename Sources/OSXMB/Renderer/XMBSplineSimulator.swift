@@ -224,11 +224,10 @@ public final class XMBSplineSimulator {
             for b in 0..<4 {
                 let baseXY = baseX + (iy + b) * strideY
                 let wab = wa * wy[b]
-                let d0 = ffdLattice[baseXY + iz]
-                let d1 = ffdLattice[baseXY + iz + 1]
-                let d2 = ffdLattice[baseXY + iz + 2]
-                let d3 = ffdLattice[baseXY + iz + 3]
-                acc += wab * (d0 * wz[0] + d1 * wz[1] + d2 * wz[2] + d3 * wz[3])
+                let d01: SIMD3<Float> = ffdLattice[baseXY + iz] * wz[0] + ffdLattice[baseXY + iz + 1] * wz[1]
+                let d23: SIMD3<Float> = ffdLattice[baseXY + iz + 2] * wz[2] + ffdLattice[baseXY + iz + 3] * wz[3]
+                let dSum: SIMD3<Float> = d01 + d23
+                acc += dSum * wab
             }
         }
         return acc
@@ -388,11 +387,16 @@ public final class XMBSplineSimulator {
                     let c2 = ctrlClip[row + 2]
                     let c3 = ctrlClip[row + 3]
 
-                    let colBlend = c0 * wv[0] + c1 * wv[1] + c2 * wv[2] + c3 * wv[3]
-                    let colDerivV = c0 * dwv[0] + c1 * dwv[1] + c2 * dwv[2] + c3 * dwv[3]
+                    let cBlend01: SIMD4<Float> = c0 * wv[0] + c1 * wv[1]
+                    let cBlend23: SIMD4<Float> = c2 * wv[2] + c3 * wv[3]
+                    let colBlend: SIMD4<Float> = cBlend01 + cBlend23
 
-                    let wa = wu[a]
-                    let dwa = dwu[a]
+                    let cDeriv01: SIMD4<Float> = c0 * dwv[0] + c1 * dwv[1]
+                    let cDeriv23: SIMD4<Float> = c2 * dwv[2] + c3 * dwv[3]
+                    let colDerivV: SIMD4<Float> = cDeriv01 + cDeriv23
+
+                    let wa: Float = wu[a]
+                    let dwa: Float = dwu[a]
                     clipP += colBlend * wa
                     dPu += SIMD3<Float>(colBlend.x, colBlend.y, colBlend.z) * dwa
                     dPv += SIMD3<Float>(colDerivV.x, colDerivV.y, colDerivV.z) * wa
@@ -401,7 +405,10 @@ public final class XMBSplineSimulator {
                     let vp1 = ctrlView[row + 1]
                     let vp2 = ctrlView[row + 2]
                     let vp3 = ctrlView[row + 3]
-                    viewP += (vp0 * wv[0] + vp1 * wv[1] + vp2 * wv[2] + vp3 * wv[3]) * wa
+                    let vBlend01: SIMD3<Float> = vp0 * wv[0] + vp1 * wv[1]
+                    let vBlend23: SIMD3<Float> = vp2 * wv[2] + vp3 * wv[3]
+                    let vBlend: SIMD3<Float> = vBlend01 + vBlend23
+                    viewP += vBlend * wa
                 }
 
                 let oldnrm = simd_cross(dPu, dPv) * jacobianScale
