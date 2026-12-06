@@ -72,6 +72,7 @@ public final class XMBSharedGPUCore {
     public let hdrSampleCount: Int
     fileprivate let backgroundPipeline: MTLRenderPipelineState
     fileprivate let wavePipeline: MTLRenderPipelineState
+    fileprivate let waveCompositePipeline: MTLRenderPipelineState
     fileprivate let particlePipeline: MTLRenderPipelineState
     fileprivate let glareExtractPipeline: MTLRenderPipelineState
     fileprivate let gaussianBlurPipeline: MTLRenderPipelineState
@@ -196,6 +197,7 @@ public final class XMBSharedGPUCore {
 
         guard let bgPipe = makePipe(vertex: "fs_quad_vertex", fragment: "background_fragment", colorFormat: hdrFormat, sampleCount: msaaSamples),
               let wvPipe = makePipe(vertex: "wave_vertex", fragment: "wave_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples),
+              let wcPipe = makePipe(vertex: "fs_quad_vertex", fragment: "wave_only_composite_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples),
               let ptPipe = makePipe(vertex: "particle_vertex", fragment: "particle_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples),
               let glPipe = makePipe(vertex: "fs_quad_vertex", fragment: "glare_extract_fragment", colorFormat: hdrFormat),
               let gbPipe = makePipe(vertex: "fs_quad_vertex", fragment: "gaussian_blur_fragment", colorFormat: hdrFormat),
@@ -207,6 +209,7 @@ public final class XMBSharedGPUCore {
 
         self.backgroundPipeline = bgPipe
         self.wavePipeline = wvPipe
+        self.waveCompositePipeline = wcPipe
         self.particlePipeline = ptPipe
         self.glareExtractPipeline = glPipe
         self.gaussianBlurPipeline = gbPipe
@@ -476,8 +479,9 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
     private let core: XMBSharedGPUCore
     private let settings: XMBSettings
 
-    // Per-view offscreen HDR (4x MSAA + resolved) & Half-Res Bloom render targets
+    // Per-view offscreen HDR (4x MSAA + resolved wave accum & scene) & Half-Res Bloom render targets
     private var hdrMsaaTex: MTLTexture?
+    private var waveAccumTex: MTLTexture?
     private var hdrSceneTex: MTLTexture?
     private var bloomPingTex: MTLTexture?
     private var bloomPongTex: MTLTexture?
@@ -517,6 +521,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         hdrDesc.usage = [.renderTarget, .shaderRead]
         hdrDesc.storageMode = .private
         hdrSceneTex = core.device.makeTexture(descriptor: hdrDesc)
+        waveAccumTex = core.device.makeTexture(descriptor: hdrDesc)
 
         if core.hdrSampleCount > 1 {
             let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -568,6 +573,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         ensureRenderTargets(width: width, height: height)
 
         guard let hdrTex = hdrSceneTex,
+              let waveTex = waveAccumTex,
               let pingTex = bloomPingTex,
               let pongTex = bloomPongTex,
               let drawable = view.currentDrawable,
@@ -635,7 +641,44 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         )
 
         // ====================================================================
-        // PASS 1: Render HDR Scene (Background + 3 Silk Wave Layers + Particles, 4x MSAA)
+        // PASS 1A: Render 3 Interwoven Silk/Glass Wave Layers into Isolated 4x MSAA
+        //          Buffer (`waveAccumTex`) so Layer Junctions Can Be Soft-Compressed!
+        // ====================================================================
+        let wavePass = MTLRenderPassDescriptor()
+        if core.hdrSampleCount > 1, let msaaTex = hdrMsaaTex {
+            wavePass.colorAttachments[0].texture = msaaTex
+            wavePass.colorAttachments[0].resolveTexture = waveTex
+            wavePass.colorAttachments[0].loadAction = .clear
+            wavePass.colorAttachments[0].storeAction = .multisampleResolve
+        } else {
+            wavePass.colorAttachments[0].texture = waveTex
+            wavePass.colorAttachments[0].loadAction = .clear
+            wavePass.colorAttachments[0].storeAction = .store
+        }
+        wavePass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        if let wEnc = cmdBuf.makeRenderCommandEncoder(descriptor: wavePass) {
+            wEnc.setRenderPipelineState(core.wavePipeline)
+            wEnc.setCullMode(.none) // Double-sided translucent glass/silk sheet
+            wEnc.setVertexBuffer(core.vertexBuffers[slot], offset: 0, index: 0)
+            wEnc.setVertexBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 1)
+            wEnc.setFragmentBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 0)
+            wEnc.setFragmentTexture(core.stripesTex, index: 0)
+            wEnc.setFragmentTexture(core.fresLut1Tex, index: 1)
+            wEnc.setFragmentSamplerState(core.linearRepeatSampler, index: 0)
+            wEnc.setFragmentSamplerState(core.linearClampSampler, index: 1)
+            wEnc.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: core.splineSim.indices.count,
+                indexType: .uint32,
+                indexBuffer: core.indexBuffer,
+                indexBufferOffset: 0
+            )
+            wEnc.endEncoding()
+        }
+
+        // ====================================================================
+        // PASS 1B: Render HDR Scene (Background + Soft-Knee Compressed Waves + Particles)
         // ====================================================================
         let hdrPass = MTLRenderPassDescriptor()
         if core.hdrSampleCount > 1, let msaaTex = hdrMsaaTex {
@@ -651,7 +694,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         hdrPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: hdrPass) {
-            // 1A. Dynamic PS3 Background
+            // 1. Dynamic PS3 Background
             enc.setRenderPipelineState(core.backgroundPipeline)
             enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
             enc.setFragmentBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
@@ -662,23 +705,12 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-            // 1B. Exact PS3 `lines1.vpo` + `lines1.fpo` B-Spline FFD Silk Ribbon (Additive HDR accumulation)
-            enc.setRenderPipelineState(core.wavePipeline)
-            enc.setCullMode(.none) // Double-sided translucent silk sheet so overlapping folds sum additively
-            enc.setVertexBuffer(core.vertexBuffers[slot], offset: 0, index: 0)
-            enc.setVertexBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 1)
-            enc.setFragmentBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 0)
-            enc.setFragmentTexture(core.stripesTex, index: 0)
-            enc.setFragmentTexture(core.fresLut1Tex, index: 1)
-            enc.setFragmentSamplerState(core.linearRepeatSampler, index: 0)
-            enc.setFragmentSamplerState(core.linearClampSampler, index: 1)
-            enc.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: core.splineSim.indices.count,
-                indexType: .uint32,
-                indexBuffer: core.indexBuffer,
-                indexBufferOffset: 0
-            )
+            // 2. Soft-Knee Compressed Multi-Layer Wave Composite (prevents junction blowouts!)
+            enc.setRenderPipelineState(core.waveCompositePipeline)
+            enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+            enc.setFragmentTexture(waveTex, index: 0)
+            enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             // 1C. Fine Iridescent Sparkle Particles
             if settings.showParticles && params.particleGlobalAlpha > 0.01 {
