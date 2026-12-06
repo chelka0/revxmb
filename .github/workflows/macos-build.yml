@@ -7,6 +7,9 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-macos:
     runs-on: macos-latest
@@ -20,16 +23,44 @@ jobs:
           python3 scripts/extract_xmb_resources.py
 
       - name: Compile Universal2 Binary (arm64 + x86_64) & Build OSXMB.app
+        id: build
         run: |
-          ./scripts/build_app.sh --universal
+          set -o pipefail
+          ./scripts/build_app.sh --universal 2>&1 | tee build.log
+          file dist/OSXMB.app/Contents/MacOS/OSXMB | tee -a build.log
 
-      - name: Package OSXMB.app.zip artifact
+      - name: Emit compiler diagnostics on failure
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          text = Path("build.log").read_text(errors="replace") if Path("build.log").exists() else "no build.log"
+          tail = "\n".join(text.splitlines()[-40:]).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title=Build Diagnostics::{tail}")
+          PY
+
+      - name: Package OSXMB.app.zip
         run: |
           cd dist
-          ditto -c -k --sequesterRsrc --keepParent OSXMB.app OSXMB-macOS.zip
+          ditto -c -k --sequesterRsrc --keepParent OSXMB.app OSXMB-macOS-universal.zip
+          ls -lh OSXMB-macOS-universal.zip
 
-      - name: Upload OSXMB.app artifact
+      - name: Publish GitHub Pre-Release Asset (OSXMB-macOS-universal.zip)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/OSXMB-macOS-universal.zip --clobber
+          else
+            gh release create "$TAG" dist/OSXMB-macOS-universal.zip \
+              --prerelease \
+              --title "OSXMB macOS Universal Build" \
+              --notes "Automated Universal2 (Apple Silicon arm64 + Intel x86_64) build of OSXMB.app from commit ${{ github.sha }}."
+          fi
+
+      - name: Upload Actions Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OSXMB-macOS
-          path: dist/OSXMB-macOS.zip
+          name: OSXMB-macOS-universal
+          path: dist/OSXMB-macOS-universal.zip
