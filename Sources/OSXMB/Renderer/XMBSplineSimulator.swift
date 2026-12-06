@@ -28,7 +28,7 @@ public final class XMBSplineSimulator {
         public var u: Float, v: Float, vx: Float, vy: Float
     }
 
-    /// Per-layer configuration for the 3 interwoven gossamer silk wave sheets.
+    /// Per-layer configuration for the 2 interwoven glossy wave sheets.
     private struct SheetLayerSpec {
         var phaseOffset: Float
         var speedScale: Float
@@ -42,7 +42,7 @@ public final class XMBSplineSimulator {
     }
 
     private static let layerSpecs: [SheetLayerSpec] = [
-        // Sheet 0: Primary hero PS3 XMB silk ribbon
+        // Sheet 0: Primary hero PS3 XMB liquid-glass silk ribbon
         SheetLayerSpec(
             phaseOffset: 0.0,
             speedScale: 1.00,
@@ -52,36 +52,24 @@ public final class XMBSplineSimulator {
             heightScale: 1.00,
             foldScale: 1.00,
             ffdPhaseShift: 0.0,
-            radianceWeight: 0.68
+            radianceWeight: 0.78
         ),
-        // Sheet 1: Secondary counter-twisting silk veil (slightly deeper in Z, weaving across primary)
+        // Sheet 1: Secondary counter-twisting glossy veil (weaving smoothly across primary in 3D depth)
         SheetLayerSpec(
-            phaseOffset: 2.15,
+            phaseOffset: 2.25,
             speedScale: 0.84,
             twistSign: -1.0,
-            yOffset: 0.06,
-            zOffset: -0.34,
-            heightScale: 0.88,
-            foldScale: 0.92,
-            ffdPhaseShift: 1.35,
-            radianceWeight: 0.50
-        ),
-        // Sheet 2: Tertiary wide atmospheric gossamer aura layer (slower, broader, soft depth envelope)
-        SheetLayerSpec(
-            phaseOffset: 4.35,
-            speedScale: 0.70,
-            twistSign: 1.0,
-            yOffset: -0.07,
-            zOffset: 0.28,
-            heightScale: 1.14,
-            foldScale: 0.80,
-            ffdPhaseShift: 2.75,
-            radianceWeight: 0.40
+            yOffset: 0.04,
+            zOffset: -0.30,
+            heightScale: 0.90,
+            foldScale: 0.94,
+            ffdPhaseShift: 1.45,
+            radianceWeight: 0.58
         )
     ]
 
     // MARK: - Mesh Resolution
-    public let sheetCount: Int = 3
+    public let sheetCount: Int = 2
     public let ctrlCols: Int = 19
     public let ctrlRows: Int = 19
     public let numU: Int
@@ -289,7 +277,8 @@ public final class XMBSplineSimulator {
         let uFunnel = max(u - 0.225, 0.0) / 0.098
         let leftFunnel = expf(-(uFunnel * uFunnel))
 
-        let throatCenter: Float = 0.378 + Float(sheetIndex - 1) * 0.032
+        let sheetShift = Float(sheetIndex) - 0.5
+        let throatCenter: Float = 0.378 + sheetShift * 0.036
         let uThroat = (u - throatCenter) / 0.092
         let throat = expf(-(uThroat * uThroat))
 
@@ -336,7 +325,7 @@ public final class XMBSplineSimulator {
         let vVeil = (v - 0.84) / 0.14
         let upperVeil = expf(-(vVeil * vVeil)) * powf(uVeil, 1.25) * (0.48 + 0.11 * sinf(tPhase * 0.31 + u * 2.8))
 
-        let sloopCenter: Float = 0.72 + Float(sheetIndex - 1) * 0.035
+        let sloopCenter: Float = 0.72 + sheetShift * 0.040
         let uSloop = (u - sloopCenter) / 0.115
         let sloop = expf(-(uSloop * uSloop)) * spec.foldScale
         let loopPhase = (v - 0.46) * .pi * 2.25 - (u - sloopCenter) * 6.2 + tPhase * 0.58

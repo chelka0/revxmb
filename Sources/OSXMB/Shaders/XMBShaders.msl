@@ -402,45 +402,55 @@ fragment float4 wave_fragment(
     // Gentle high-curvature limiter (`causticAA`) that preserves crisp glossy highlights
     float causticAA = 1.0 / (1.0 + aaWidth * 2.2);
 
-    // Dielectric Thin-Glass / Glossy Crystal Specular & Fresnel Augmentation:
-    // 1) Schlick dielectric glass Fresnel (`R0 = 0.04`, `(1 - |E·N|)^5`) keeps interiors crystal-clear & dark
-    //    (high contrast against background!) while giving curved edges a liquid-glass sheen.
+    // Dielectric Thin-Glass / Liquid-Crystal Gloss & Specular Augmentation:
+    // 1) Schlick dielectric glass Fresnel (`(1 - |E·N|)^5`) + clearcoat grazing reflection keeps front-facing
+    //    interiors ultra-transparent (`body = 0.0055`) while curved edges gleam like blown optical glass!
     float oneMinusCos = saturate(1.0 - smoothAbsEdotN);
     float oneMinusCos2 = oneMinusCos * oneMinusCos;
-    float glassFresnel = 0.025 + 0.975 * (oneMinusCos2 * oneMinusCos2 * oneMinusCos);
+    float glassFresnel = 0.02 + 0.98 * (oneMinusCos2 * oneMinusCos2 * oneMinusCos);
 
-    // 2) Dual-lobe directional studio reflection (`L1` key light from bottom-right PS3 sun + `L2` overhead sky rim)
-    //    using half-vectors `H1`, `H2` and double-sided `abs(dot(N, H))` for thin blown-glass sheets!
+    // 2) View-space environment reflection (`R = reflect(E, N)`) + 3-light studio clearcoat specular:
+    //    Because `N` and `E` bend continuously across every 3D fold, `R.y` and `ndh` create authentic
+    //    moving liquid-glass reflection bands ("блики по стеклу") that glide across the ribbon as it undulates!
     float3 V = -E;
+    float3 R = reflect(E, N);
+    float envHorizon = exp2(-18.0 * R.y * R.y) * saturate(0.55 + 0.45 * R.x);
+    float envSky = pow(saturate(R.y * 0.65 + 0.35), 4.0);
+    float clearcoatEnv = (envHorizon * 0.14 + envSky * 0.05) * (0.18 + 0.82 * glassFresnel);
+
     float3 H1 = normalize(V + float3(0.46, -0.34, 0.82));
     float3 H2 = normalize(V + float3(-0.28, 0.62, 0.73));
+    float3 H3 = normalize(V + float3(0.12, 0.16, 0.98));
     float ndh1 = abs(dot(N, H1));
     float ndh2 = abs(dot(N, H2));
+    float ndh3 = abs(dot(N, H3));
 
-    // Broad glossy glass sheen (`pow 28`) + razor-clean mirror highlight (`pow 140`, Toksvig-stabilized)
-    float specGloss = pow(ndh1, 28.0) * 0.085 + pow(ndh2, 22.0) * 0.045;
-    float specMirror = (pow(ndh1, 140.0) * 0.19 + pow(ndh2, 110.0) * 0.09) * causticAA;
-    // Modulate glass specular slightly by grazing Fresnel & micro-fiber sheen so it feels integrated with the ribbon
-    float glassSpec = (specGloss + specMirror) * (0.45 + 0.55 * oneMinusCos) * mix(0.90, 1.12, stripe);
+    // Wet glossy sheen (`pow 34`) + razor-clean clearcoat mirror highlight (`pow 180` & `pow 320`, Toksvig-stabilized)
+    float specGloss = pow(ndh1, 34.0) * 0.115 + pow(ndh2, 26.0) * 0.065 + pow(ndh3, 18.0) * 0.035;
+    float specMirror = (pow(ndh1, 180.0) * 0.28 + pow(ndh2, 140.0) * 0.14 + pow(ndh3, 320.0) * 0.16) * causticAA;
+    float glassSpec = (specGloss + specMirror + clearcoatEnv) * (0.38 + 0.62 * oneMinusCos) * mix(0.90, 1.12, stripe);
+
+    // Crisp optical glass fold-edge refraction line right at the grazing tangent (`smoothAbsEdotN ≈ 0.055`)
+    float foldDelta = (smoothAbsEdotN - 0.052) / 0.038;
+    float glassCausticLine = exp2(-foldDelta * foldDelta * 1.4427) * causticAA;
 
     float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55);
     float vEdge = saturate(in.tex1.w);
 
-    // Crystal-clear interior (`0.0085` ultra-transparent body) + steep glossy Fresnel rim + bright glass caustic + specular!
-    float body = 0.0085 * pow(saturate(1.0 - smoothAbsEdotN * 0.95), 1.65) * mix(0.86, 1.14, stripe);
-    float rim = u.fresnel * (pow(fl.b, 1.75) * 0.30 + glassFresnel * 0.15);
-    float caustic = u.brightness * fl.r * 0.175 * causticAA;
-    float specContribution = (0.55 + 0.45 * u.brightness) * glassSpec;
+    // Ultra-clear glass interior (`0.0055`) + steep dielectric rim + bright glass caustic + wet clearcoat specular!
+    float body = 0.0055 * pow(saturate(1.0 - smoothAbsEdotN * 0.96), 1.85) * mix(0.88, 1.12, stripe);
+    float rim = u.fresnel * (pow(fl.b, 2.05) * 0.31 + glassFresnel * 0.21);
+    float caustic = u.brightness * (fl.r * 0.195 * causticAA + glassCausticLine * 0.11);
+    float specContribution = (0.60 + 0.45 * u.brightness) * glassSpec;
 
     float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
     float specVal = specContribution * falloffFac * vEdge * u.radianceGain;
 
     // Exact `LinesController.vpo` + `LinesControllerQuin.fpo` horizontal tint (`abs(hgradcol) * wave_val`),
-    // plus subtle pearlescent white-tinted dielectric highlight (`mix(hgradCol, white, 0.52)`) on glossy reflections
-    // and grazing caustics — giving the unmistakable wet/glassy PS3 crystal sheen!
+    // paired with bright dielectric white specular (`mix(hgradCol, white, 0.72)`) on glossy reflections & fold caustics!
     float3 hgradCol = abs(mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenX));
-    float3 glassHighlightTint = mix(hgradCol, float3(1.0, 1.0, 1.0), 0.52);
-    float causticWhiteness = saturate(fl.r * 0.35);
+    float3 glassHighlightTint = mix(hgradCol, float3(1.0, 1.0, 1.0), 0.72);
+    float causticWhiteness = saturate(fl.r * 0.48 + glassCausticLine * 0.35);
     float3 baseTint = mix(hgradCol, glassHighlightTint, causticWhiteness);
     float3 hdrWave = waveVal * baseTint + specVal * glassHighlightTint;
 
