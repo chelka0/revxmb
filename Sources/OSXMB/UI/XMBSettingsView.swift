@@ -1,0 +1,206 @@
+import AppKit
+import SwiftUI
+
+public struct XMBSettingsView: View {
+    @ObservedObject var settings: XMBSettings = .shared
+    let onTogglePreviewWindow: () -> Void
+    let onQuit: () -> Void
+
+    private var customColorBinding: Binding<Color> {
+        Binding<Color>(
+            get: {
+                Color(
+                    .sRGB,
+                    red: settings.customColorRed,
+                    green: settings.customColorGreen,
+                    blue: settings.customColorBlue,
+                    opacity: 1.0
+                )
+            },
+            set: { newColor in
+                if let nsColor = NSColor(newColor).usingColorSpace(.sRGB) {
+                    settings.customColorRed = Double(nsColor.redComponent)
+                    settings.customColorGreen = Double(nsColor.greenComponent)
+                    settings.customColorBlue = Double(nsColor.blueComponent)
+                }
+            }
+        )
+    }
+
+    public init(onTogglePreviewWindow: @escaping () -> Void, onQuit: @escaping () -> Void) {
+        self.onTogglePreviewWindow = onTogglePreviewWindow
+        self.onQuit = onQuit
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Header
+            HStack {
+                Image(systemName: "water.waves")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("OSXMB — PS3 XMB Waves")
+                        .font(.headline)
+                    Text("Нативный Metal-порт волн lines.qrc")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: { settings.isPaused.toggle() }) {
+                    Label(
+                        settings.isPaused ? "Старт" : "Пауза",
+                        systemImage: settings.isPaused ? "play.fill" : "pause.fill"
+                    )
+                }
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            // Color & Preset Section
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Цветовая схема и тема")
+                    .font(.subheadline.weight(.semibold))
+
+                Picker("Режим", selection: $settings.colorMode) {
+                    ForEach(XMBColorMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+
+                switch settings.colorMode {
+                case .ps3Auto:
+                    Text("Автоматически меняет цвет фона по 12 месяцам PS3 и плавно переходит между рассветом, днем, закатом и ночью.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                case .fixedMonth:
+                    Picker("Месяц", selection: $settings.selectedMonth) {
+                        ForEach(1...12, id: \.self) { m in
+                            Text(XMBSettings.monthNamesRU[m - 1]).tag(m)
+                        }
+                    }
+                    Picker("Сутки", selection: $settings.timeOfDayChoice) {
+                        ForEach(XMBTimeOfDayChoice.allCases) { tod in
+                            Text(tod.title).tag(tod)
+                        }
+                    }
+
+                case .originalPreset:
+                    Picker("Пресет", selection: $settings.selectedPresetName) {
+                        ForEach(XMBSettings.availablePresets, id: \.id) { item in
+                            Text(item.label).tag(item.id)
+                        }
+                    }
+
+                case .customColor:
+                    HStack {
+                        ColorPicker("Оттенок фона", selection: customColorBinding, supportsOpacity: false)
+                        Spacer()
+                        Picker("", selection: $settings.timeOfDayChoice) {
+                            Text("День").tag(XMBTimeOfDayChoice.day)
+                            Text("Ночь").tag(XMBTimeOfDayChoice.night)
+                        }
+                        .frame(width: 110)
+                    }
+                }
+            }
+
+            Divider()
+
+            // Waves & Visual Pipeline Section
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Параметры рендерера PS3")
+                    .font(.subheadline.weight(.semibold))
+
+                Toggle("Мерцающие частицы (Iridescent Bokeh)", isOn: $settings.showParticles)
+                if settings.showParticles {
+                    HStack {
+                        Text("Плотность частиц")
+                            .font(.caption)
+                        Slider(value: $settings.particleDensity, in: 0.15...1.5)
+                        Text("\(Int(settings.particleDensity * 100))%")
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                }
+
+                Toggle("HDR Glare & хроматическое свечение", isOn: $settings.enableHDRGlare)
+
+                HStack {
+                    Text("Скорость волн")
+                        .font(.caption)
+                    Slider(value: $settings.waveSpeedMultiplier, in: 0.2...2.5)
+                    Text(String(format: "%.1fx", settings.waveSpeedMultiplier))
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 38, alignment: .trailing)
+                }
+
+                HStack {
+                    Text("Яркость (Exposure)")
+                        .font(.caption)
+                    Slider(value: $settings.brightnessMultiplier, in: 0.4...1.8)
+                    Text("\(Int(settings.brightnessMultiplier * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 38, alignment: .trailing)
+                }
+
+                Toggle("Ручной выбор FFD-шейдера волны", isOn: $settings.overrideFFDShader)
+                if settings.overrideFFDShader {
+                    Picker("FFD Shader", selection: $settings.ffdShaderMode) {
+                        Text("FFD 0 — Soliton Pulse").tag(0)
+                        Text("FFD 1 — Classic XMB Silk").tag(1)
+                        Text("FFD 2 — Harmonic Ribbon").tag(2)
+                        Text("FFD 3 — Deep Calm").tag(3)
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Divider()
+
+            // Performance & System Section
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Частота кадров")
+                        .font(.caption)
+                    Spacer()
+                    Picker("", selection: $settings.targetFPS) {
+                        Text("30 FPS").tag(30)
+                        Text("60 FPS").tag(60)
+                        Text("120 FPS").tag(120)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 195)
+                }
+
+                Toggle("Экономия энергии в режиме энергосбережения", isOn: $settings.pauseOnBatteryPowerSave)
+                    .font(.caption)
+                Toggle("Запускать при входе в macOS", isOn: $settings.launchAtLogin)
+                    .font(.caption)
+            }
+
+            Divider()
+
+            // Footer Actions
+            HStack {
+                Button("Окно предпросмотра") {
+                    onTogglePreviewWindow()
+                }
+                .controlSize(.small)
+
+                Spacer()
+
+                Button("Выход") {
+                    onQuit()
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .frame(width: 360)
+    }
+}

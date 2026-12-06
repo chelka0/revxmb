@@ -1,0 +1,35 @@
+name: Build macOS Wallpaper App
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify PS3 XMB resource extraction script
+        run: |
+          brew install sevenzip
+          python3 scripts/extract_xmb_resources.py
+
+      - name: Compile Universal2 Binary (arm64 + x86_64) & Build OSXMB.app
+        run: |
+          ./scripts/build_app.sh --universal
+
+      - name: Package OSXMB.app.zip artifact
+        run: |
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent OSXMB.app OSXMB-macOS.zip
+
+      - name: Upload OSXMB.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OSXMB-macOS
+          path: dist/OSXMB-macOS.zip

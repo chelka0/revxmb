@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ============================================================================
+# Build standalone native macOS application bundle: dist/OSXMB.app
+# Works on macOS Ventura (13.0)+ / Sonoma / Sequoia (Apple Silicon & Intel)
+# Requires only Xcode Command Line Tools (`xcode-select --install`) or Xcode.
+# ============================================================================
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+APP_NAME="OSXMB"
+BUNDLE_ID="io.github.chelka0.osx-xmb"
+DIST_DIR="$ROOT_DIR/dist"
+APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+# 1. Re-extract resources from ps3_xmb_res.7z.* if missing
+if [[ ! -f "$ROOT_DIR/Sources/OSXMB/Resources/presets.json" ]]; then
+    echo "==> Extracting PS3 XMB resources from split archive..."
+    python3 "$ROOT_DIR/scripts/extract_xmb_resources.py"
+fi
+
+# 2. Build Release executable via Swift Package Manager
+if [[ "${1:-}" == "--universal" ]]; then
+    echo "==> Compiling Swift + Metal Universal2 binary (arm64 + x86_64, Release)..."
+    swift build -c release --arch arm64 --arch x86_64
+    BIN_PATH="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/${APP_NAME}"
+else
+    echo "==> Compiling Swift + Metal native binary (Release)..."
+    swift build -c release
+    BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+fi
+
+if [[ ! -x "$BIN_PATH" ]]; then
+    echo "Error: compiled binary not found at $BIN_PATH" >&2
+    exit 1
+fi
+
+# 3. Assemble .app bundle structure
+echo "==> Packaging ${APP_BUNDLE}..."
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
+chmod +x "$MACOS_DIR/$APP_NAME"
+
+# Copy PS3 resources & Metal shader source
+cp -R "$ROOT_DIR/Sources/OSXMB/Resources" "$RESOURCES_DIR/Resources"
+cp "$ROOT_DIR/Sources/OSXMB/Shaders/XMBShaders.metal" "$RESOURCES_DIR/XMBShaders.metal"
+
+# Optional: precompile Metal shader library into default.metallib if xcrun metal is available
+if xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+    echo "==> Precompiling XMBShaders.metal -> default.metallib..."
+    TMP_AIR="$(mktemp -t xmb_shaders).air"
+    xcrun -sdk macosx metal -c "$ROOT_DIR/Sources/OSXMB/Shaders/XMBShaders.metal" -o "$TMP_AIR"
+    xcrun -sdk macosx metallib "$TMP_AIR" -o "$RESOURCES_DIR/default.metallib"
+    rm -f "$TMP_AIR"
+fi
+
+# 4. Write Info.plist (LSUIElement = true so it runs cleanly in Menu Bar without Dock clutter)
+cat > "$CONTENTS_DIR/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>ru</string>
+    <key>CFBundleExecutable</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleIdentifier</key>
+    <string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleDisplayName</key>
+    <string>OSXMB Waves</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+# 5. Ad-hoc codesign so macOS Gatekeeper / SMAppService accepts local execution
+if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
+
+echo ""
+echo "Success! Built macOS wallpaper app:"
+echo "  $APP_BUNDLE"
+echo ""
+echo "Launch with:"
+echo "  open \"$APP_BUNDLE\""
+echo "Or copy to /Applications:"
+echo "  cp -R \"$APP_BUNDLE\" /Applications/"

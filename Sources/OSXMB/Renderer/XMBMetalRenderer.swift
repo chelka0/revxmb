@@ -1,0 +1,832 @@
+import AppKit
+import Foundation
+import Metal
+import MetalKit
+import simd
+
+// MARK: - Metal Uniform Buffer Layouts (matching XMBShaders.metal byte-for-byte)
+
+private struct MetalBackgroundUniforms {
+    var color1: SIMD4<Float>
+    var color2: SIMD4<Float>
+    var color3: SIMD4<Float>
+    var color4: SIMD4<Float>
+    var customColor: SIMD4<Float>
+    var dayTime: Float
+    var nightTime: Float
+    var monthBlend: Float
+    var nightDayBlend: Float
+    var nightBrightness: Float
+    var colourShader: Int32
+    var exposure: Float
+    var whiteSqrRcp: Float
+}
+
+private struct MetalWaveUniforms {
+    var viewProjMatrix: simd_float4x4
+    var modelMatrix: simd_float4x4
+    var eyeWorld: SIMD4<Float>
+    var hgradLeft: SIMD4<Float>
+    var hgradRight: SIMD4<Float>
+    var spacing: Float
+    var thinness: Float
+    var brightness: Float
+    var mipmapBias: Float
+    var fresnel: Float
+    var falloff: Float
+    var lineShader: Int32
+    var time: Float
+}
+
+private struct MetalParticleUniforms {
+    var viewMatrix: simd_float4x4
+    var viewProjMatrix: simd_float4x4
+    var spotPos: SIMD4<Float>
+    var camPos: SIMD4<Float>
+    var sizeParams: SIMD4<Float>
+    var focusNear: SIMD4<Float>
+    var focusFar: SIMD4<Float>
+    var shadeParams: SIMD4<Float>
+    var extraParams: SIMD4<Float>
+}
+
+private struct MetalPostUniforms {
+    var texelSize: SIMD2<Float>
+    var blurDir: SIMD2<Float>
+    var exposure: Float
+    var whiteSqrRcp: Float
+    var glareLevel: Float
+    var glareThresh: Float
+    var gaussianRad: SIMD4<Float> // xyz = R/G/B blur radii, w = ditherStrength
+    var time: Float
+    var glareEnabled: Int32
+    var pad: SIMD2<Float>
+}
+
+// MARK: - Shared GPU Core (Textures + Compiled Pipelines + Simulation State)
+
+public final class XMBSharedGPUCore {
+    public static let shared: XMBSharedGPUCore? = XMBSharedGPUCore()
+
+    public let device: MTLDevice
+    public let commandQueue: MTLCommandQueue
+
+    // Render pipelines
+    fileprivate let backgroundPipeline: MTLRenderPipelineState
+    fileprivate let wavePipeline: MTLRenderPipelineState
+    fileprivate let particlePipeline: MTLRenderPipelineState
+    fileprivate let glareExtractPipeline: MTLRenderPipelineState
+    fileprivate let gaussianBlurPipeline: MTLRenderPipelineState
+    fileprivate let compositePipeline: MTLRenderPipelineState
+
+    // Samplers
+    fileprivate let linearClampSampler: MTLSamplerState
+    fileprivate let linearRepeatSampler: MTLSamplerState
+
+    // Extracted PS3 Textures
+    fileprivate let monthDayTextures: [MTLTexture]    // 01..12
+    fileprivate let monthNightTextures: [MTLTexture]  // 01..12
+    fileprivate let fresLutTex: MTLTexture
+    fileprivate let fresLut1Tex: MTLTexture
+    fileprivate let stripesTex: MTLTexture
+    fileprivate let noiseTex: MTLTexture
+    fileprivate let iridescentTex: MTLTexture
+
+    // Presets
+    public let presetBundle: XMBPresetBundle
+
+    // Shared simulation (updated once per frame across multi-monitor setups!)
+    fileprivate let splineSim: XMBSplineSimulator
+    fileprivate let particleSim: XMBParticleSystem
+    fileprivate let indexBuffer: MTLBuffer
+    fileprivate var vertexBuffers: [MTLBuffer] = []
+    fileprivate var particleBuffers: [MTLBuffer] = []
+    fileprivate let maxFramesInFlight = 3
+    fileprivate var currentFrameSlot = 0
+    fileprivate var lastSimTimestamp: CFTimeInterval = 0
+    fileprivate var accumulatedTime: Float = 0
+    fileprivate var currentResolvedParams = XMBResolvedParams()
+
+    private init?() {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let queue = dev.makeCommandQueue() else {
+            NSLog("[OSXMB] Failed to initialize Metal device / command queue.")
+            return nil
+        }
+        self.device = dev
+        self.commandQueue = queue
+
+        // Compile Metal shaders from default library or runtime source file (`XMBShaders.metal`)
+        let library: MTLLibrary
+        if let defaultLib = dev.makeDefaultLibrary(),
+           defaultLib.makeFunction(name: "wave_vertex") != nil {
+            library = defaultLib
+        } else if let shaderURL = XMBResourceLocator.shaderSourceURL(),
+                  let source = try? String(contentsOf: shaderURL, encoding: .utf8),
+                  let compiled = try? dev.makeLibrary(source: source, options: nil) {
+            library = compiled
+        } else {
+            NSLog("[OSXMB] Failed to load or compile XMBShaders.metal")
+            return nil
+        }
+
+        // Load presets.json
+        if let bundle = XMBResourceLocator.loadPresetBundle() {
+            self.presetBundle = bundle
+        } else {
+            NSLog("[OSXMB] Warning: presets.json not found, using built-in PS3 defaults")
+            self.presetBundle = XMBPresetBundle(
+                source: "builtin",
+                default: XMBPresetData(background: [:], hdr: [:], line1: [:], particles: [:], particles_spe: nil, particles_ui: nil),
+                overrides: [:]
+            )
+        }
+
+        // Build Samplers
+        let clampDesc = MTLSamplerDescriptor()
+        clampDesc.minFilter = .linear
+        clampDesc.magFilter = .linear
+        clampDesc.mipFilter = .linear
+        clampDesc.sAddressMode = .clampToEdge
+        clampDesc.tAddressMode = .clampToEdge
+        self.linearClampSampler = dev.makeSamplerState(descriptor: clampDesc)!
+
+        let repeatDesc = MTLSamplerDescriptor()
+        repeatDesc.minFilter = .linear
+        repeatDesc.magFilter = .linear
+        repeatDesc.mipFilter = .linear
+        repeatDesc.sAddressMode = .repeat
+        repeatDesc.tAddressMode = .repeat
+        self.linearRepeatSampler = dev.makeSamplerState(descriptor: repeatDesc)!
+
+        // Build Pipelines
+        let hdrFormat: MTLPixelFormat = .rgba16Float
+        let displayFormat: MTLPixelFormat = .bgra8Unorm
+
+        func makePipe(
+            vertex: String,
+            fragment: String,
+            colorFormat: MTLPixelFormat,
+            additive: Bool = false
+        ) -> MTLRenderPipelineState? {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = library.makeFunction(name: vertex)
+            desc.fragmentFunction = library.makeFunction(name: fragment)
+            desc.colorAttachments[0].pixelFormat = colorFormat
+            if additive {
+                // Exact PS3 additive energy accumulation for silk waves & bokeh particles!
+                desc.colorAttachments[0].isBlendingEnabled = true
+                desc.colorAttachments[0].rgbBlendOperation = .add
+                desc.colorAttachments[0].alphaBlendOperation = .add
+                desc.colorAttachments[0].sourceRGBBlendFactor = .one
+                desc.colorAttachments[0].destinationRGBBlendFactor = .one
+                desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+                desc.colorAttachments[0].destinationAlphaBlendFactor = .one
+            }
+            return try? dev.makeRenderPipelineState(descriptor: desc)
+        }
+
+        guard let bgPipe = makePipe(vertex: "fs_quad_vertex", fragment: "background_fragment", colorFormat: hdrFormat),
+              let wvPipe = makePipe(vertex: "wave_vertex", fragment: "wave_fragment", colorFormat: hdrFormat, additive: true),
+              let ptPipe = makePipe(vertex: "particle_vertex", fragment: "particle_fragment", colorFormat: hdrFormat, additive: true),
+              let glPipe = makePipe(vertex: "fs_quad_vertex", fragment: "glare_extract_fragment", colorFormat: hdrFormat),
+              let gbPipe = makePipe(vertex: "fs_quad_vertex", fragment: "gaussian_blur_fragment", colorFormat: hdrFormat),
+              let cmPipe = makePipe(vertex: "fs_quad_vertex", fragment: "composite_tonemap_fragment", colorFormat: displayFormat)
+        else {
+            NSLog("[OSXMB] Failed to build Metal render pipeline states.")
+            return nil
+        }
+
+        self.backgroundPipeline = bgPipe
+        self.wavePipeline = wvPipe
+        self.particlePipeline = ptPipe
+        self.glareExtractPipeline = glPipe
+        self.gaussianBlurPipeline = gbPipe
+        self.compositePipeline = cmPipe
+
+        // Load PS3 Textures from Sources/OSXMB/Resources/textures
+        let resDir = XMBResourceLocator.resourcesDirectory()
+        let fallbackWhite = XMBSharedGPUCore.makeSolidTexture(device: dev, rgba: [255, 255, 255, 255])
+
+        func loadTex(_ relPath: String) -> MTLTexture {
+            if let dir = resDir {
+                let url = dir.appendingPathComponent(relPath)
+                if let tex = XMBSharedGPUCore.loadPNGTexture(device: dev, url: url) {
+                    return tex
+                }
+            }
+            NSLog("[OSXMB] Missing texture \(relPath), using fallback.")
+            return fallbackWhite
+        }
+
+        var dayTexs: [MTLTexture] = []
+        var nightTexs: [MTLTexture] = []
+        for m in 1...12 {
+            let name = String(format: "%02d.png", m)
+            dayTexs.append(loadTex("textures/month_day/\(name)"))
+            nightTexs.append(loadTex("textures/month_night/\(name)"))
+        }
+        self.monthDayTextures = dayTexs
+        self.monthNightTextures = nightTexs
+        self.fresLutTex = loadTex("textures/lut/freslut.png")
+        self.fresLut1Tex = loadTex("textures/lut/freslut1.png")
+        self.stripesTex = loadTex("textures/lut/freslutstripes.png")
+        self.noiseTex = loadTex("textures/lut/noise.png")
+        self.iridescentTex = loadTex("textures/particles/proc_iridescent.png")
+
+        // Initialize Spline & Particle simulators + triple-buffered dynamic Metal buffers
+        self.splineSim = XMBSplineSimulator(numU: 220, numV: 44)
+        self.particleSim = XMBParticleSystem(maxParticles: 720)
+
+        let idxBytes = splineSim.indices.count * MemoryLayout<UInt32>.stride
+        self.indexBuffer = dev.makeBuffer(bytes: splineSim.indices, length: idxBytes, options: .storageModeShared)!
+
+        let vtxBytes = splineSim.vertices.count * MemoryLayout<XMBSplineSimulator.PackedWaveVertex>.stride
+        let ptBytes = particleSim.gpuInstances.count * MemoryLayout<XMBParticleSystem.PackedParticleInstance>.stride
+
+        for _ in 0..<maxFramesInFlight {
+            vertexBuffers.append(dev.makeBuffer(length: vtxBytes, options: .storageModeShared)!)
+            particleBuffers.append(dev.makeBuffer(length: ptBytes, options: .storageModeShared)!)
+        }
+
+        // Prime initial frame
+        stepSimulationIfNeeded(now: CACurrentMediaTime(), settings: XMBSettings.shared)
+    }
+
+    // MARK: - Texture Loading via CoreGraphics (deterministic linear RGBA8, no sRGB gamma distortion)
+
+    private static func loadPNGTexture(device: MTLDevice, url: URL) -> MTLTexture? {
+        guard let dataProvider = CGDataProvider(url: url as CFURL),
+              let cgImage = CGImage(
+                  pngDataProviderSource: dataProvider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ) else {
+            return nil
+        }
+
+        let width = cgImage.width
+        let height = cgImage.height
+        let bytesPerRow = width * 4
+        var rawData = [UInt8](repeating: 0, count: height * bytesPerRow)
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &rawData,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              ) else {
+            return nil
+        }
+
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = .shaderRead
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        tex.replace(
+            region: MTLRegionMake2D(0, 0, width, height),
+            mipmapLevel: 0,
+            withBytes: rawData,
+            bytesPerRow: bytesPerRow
+        )
+        return tex
+    }
+
+    private static func makeSolidTexture(device: MTLDevice, rgba: [UInt8]) -> MTLTexture {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+        desc.usage = .shaderRead
+        let tex = device.makeTexture(descriptor: desc)!
+        tex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: rgba, bytesPerRow: 4)
+        return tex
+    }
+
+    // MARK: - Per-Frame Simulation Update (deduplicated across multi-display renderers)
+
+    fileprivate func stepSimulationIfNeeded(now: CFTimeInterval, settings: XMBSettings) {
+        // Deduplicate within 4ms so 2-3 monitors share the exact same CPU B-spline & particle step!
+        if abs(now - lastSimTimestamp) < 0.004 && lastSimTimestamp > 0 {
+            return
+        }
+
+        let rawDt: Float
+        if lastSimTimestamp == 0 {
+            rawDt = 1.0 / 60.0
+        } else {
+            rawDt = Float(min(max(now - lastSimTimestamp, 0.0), 0.1))
+        }
+        lastSimTimestamp = now
+
+        let speedMul = Float(settings.waveSpeedMultiplier)
+        if !settings.isPaused {
+            accumulatedTime += rawDt * speedMul
+        }
+
+        // Resolve active PS3 .mnu parameters
+        let resolved = resolveActiveParams(settings: settings)
+        self.currentResolvedParams = resolved
+
+        currentFrameSlot = (currentFrameSlot + 1) % maxFramesInFlight
+        let ffdOverride: Int? = settings.overrideFFDShader ? settings.ffdShaderMode : nil
+
+        splineSim.update(time: accumulatedTime, params: resolved, ffdModeOverride: ffdOverride)
+        let vBuf = vertexBuffers[currentFrameSlot]
+        splineSim.vertices.withUnsafeBytes { rawPtr in
+            if let base = rawPtr.baseAddress {
+                memcpy(vBuf.contents(), base, rawPtr.count)
+            }
+        }
+
+        if settings.showParticles {
+            particleSim.step(
+                dt: settings.isPaused ? 0.0 : rawDt * max(speedMul, 0.25),
+                time: accumulatedTime,
+                params: resolved,
+                densityMultiplier: Float(settings.particleDensity),
+                splineVertices: splineSim.vertices
+            )
+            let pBuf = particleBuffers[currentFrameSlot]
+            particleSim.gpuInstances.withUnsafeBytes { rawPtr in
+                if let base = rawPtr.baseAddress {
+                    memcpy(pBuf.contents(), base, rawPtr.count)
+                }
+            }
+        }
+    }
+
+    // MARK: - Time-of-Day & Preset Resolution (authentic PS3 smooth transitions)
+
+    public func resolveTimeAndMonth(settings: XMBSettings) -> (
+        month1: Int,
+        month2: Int,
+        monthBlend: Float,
+        dayMinutes: Float,
+        nightDayBlend: Float
+    ) {
+        let cal = Calendar.current
+        let now = Date()
+        let comps = cal.dateComponents([.month, .day, .hour, .minute, .second], from: now)
+
+        let month1: Int
+        let month2: Int
+        let monthBlend: Float
+
+        if settings.colorMode == .fixedMonth {
+            month1 = max(1, min(12, settings.selectedMonth))
+            month2 = month1
+            monthBlend = 0.0
+        } else {
+            let m = max(1, min(12, comps.month ?? 1))
+            let day = Float(comps.day ?? 15)
+            // PS3 smoothly blends to the next month around mid-month (back_colours0.fpo -15 day Gaussian!)
+            month1 = m
+            month2 = (m % 12) + 1
+            monthBlend = simd_smoothstep(18.0, 31.0, day) * 0.45
+        }
+
+        let hourFloat: Float
+        let todChoice: XMBTimeOfDayChoice = (settings.colorMode == .ps3Auto) ? .auto : settings.timeOfDayChoice
+        switch todChoice {
+        case .auto:
+            let h = Float(comps.hour ?? 12)
+            let min = Float(comps.minute ?? 0)
+            let sec = Float(comps.second ?? 0)
+            hourFloat = h + min / 60.0 + sec / 3600.0
+        case .yoake:
+            hourFloat = 5.2
+        case .day:
+            hourFloat = 13.5
+        case .higure:
+            hourFloat = 19.2
+        case .night:
+            hourFloat = 0.5
+        }
+
+        // PS3 BACKGROUND.mnu curve:
+        // NIGHT2DAY BEGIN ~ 4.0..5.16, DAY2NIGHT BEGIN ~ 18.5..20.33
+        let dawnBlend = simd_smoothstep(4.2, 6.8, hourFloat)
+        let duskBlend = 1.0 - simd_smoothstep(18.2, 21.0, hourFloat)
+        let nightDayBlend = dawnBlend * duskBlend
+
+        return (month1, month2, monthBlend, hourFloat * 60.0, nightDayBlend)
+    }
+
+    private func resolveActiveParams(settings: XMBSettings) -> XMBResolvedParams {
+        let base = presetBundle.default
+        if settings.colorMode == .originalPreset {
+            let ov = presetBundle.overrides[settings.selectedPresetName]
+            return XMBResolvedParams.from(base: base, override: ov)
+        }
+
+        // Interpolate smoothly between PS3 `night`, `yoake` (dawn), `day`, and `higure` (dusk) overrides!
+        let dayP = XMBResolvedParams.from(base: base, override: presetBundle.overrides["day"])
+        let nightP = XMBResolvedParams.from(base: base, override: presetBundle.overrides["night"])
+        let yoakeP = XMBResolvedParams.from(base: base, override: presetBundle.overrides["yoake"])
+        let higureP = XMBResolvedParams.from(base: base, override: presetBundle.overrides["higure"])
+
+        let (_, _, _, dayMinutes, _) = resolveTimeAndMonth(settings: settings)
+        let h = dayMinutes / 60.0
+
+        if h < 4.0 || h >= 21.5 {
+            return nightP
+        } else if h < 6.0 {
+            return XMBResolvedParams.interpolate(nightP, yoakeP, t: (h - 4.0) / 2.0)
+        } else if h < 8.5 {
+            return XMBResolvedParams.interpolate(yoakeP, dayP, t: (h - 6.0) / 2.5)
+        } else if h < 17.5 {
+            return dayP
+        } else if h < 19.5 {
+            return XMBResolvedParams.interpolate(dayP, higureP, t: (h - 17.5) / 2.0)
+        } else {
+            return XMBResolvedParams.interpolate(higureP, nightP, t: (h - 19.5) / 2.0)
+        }
+    }
+}
+
+// MARK: - Per-View / Per-Monitor Metal Renderer
+
+public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
+    private let core: XMBSharedGPUCore
+    private let settings: XMBSettings
+
+    // Per-view offscreen HDR & Half-Res Bloom render targets
+    private var hdrSceneTex: MTLTexture?
+    private var bloomPingTex: MTLTexture?
+    private var bloomPongTex: MTLTexture?
+    private var cachedWidth: Int = 0
+    private var cachedHeight: Int = 0
+
+    public init?(mtkView: MTKView, settings: XMBSettings = .shared) {
+        guard let sharedCore = XMBSharedGPUCore.shared else { return nil }
+        self.core = sharedCore
+        self.settings = settings
+        super.init()
+
+        mtkView.device = sharedCore.device
+        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        mtkView.framebufferOnly = true
+        mtkView.preferredFramesPerSecond = settings.targetFPS
+        mtkView.isPaused = false
+        mtkView.enableSetNeedsDisplay = false
+        mtkView.delegate = self
+    }
+
+    private func ensureRenderTargets(width: Int, height: Int) {
+        guard width > 0 && height > 0 else { return }
+        if width == cachedWidth && height == cachedHeight && hdrSceneTex != nil {
+            return
+        }
+        cachedWidth = width
+        cachedHeight = height
+
+        let hdrDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        hdrDesc.usage = [.renderTarget, .shaderRead]
+        hdrDesc.storageMode = .private
+        hdrSceneTex = core.device.makeTexture(descriptor: hdrDesc)
+
+        // Quarter-area (half width/height) HDR targets for silky PS3 glare/bloom
+        let bloomW = max(1, width / 2)
+        let bloomH = max(1, height / 2)
+        let bloomDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: bloomW,
+            height: bloomH,
+            mipmapped: false
+        )
+        bloomDesc.usage = [.renderTarget, .shaderRead]
+        bloomDesc.storageMode = .private
+        bloomPingTex = core.device.makeTexture(descriptor: bloomDesc)
+        bloomPongTex = core.device.makeTexture(descriptor: bloomDesc)
+    }
+
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        ensureRenderTargets(width: Int(size.width), height: Int(size.height))
+    }
+
+    public func draw(in view: MTKView) {
+        // Respect battery low-power mode if enabled
+        if settings.pauseOnBatteryPowerSave && ProcessInfo.processInfo.isLowPowerModeEnabled {
+            view.preferredFramesPerSecond = 15
+        } else if view.preferredFramesPerSecond != settings.targetFPS {
+            view.preferredFramesPerSecond = settings.targetFPS
+        }
+
+        let size = view.drawableSize
+        let width = Int(size.width)
+        let height = Int(size.height)
+        guard width > 4, height > 4 else { return }
+        ensureRenderTargets(width: width, height: height)
+
+        guard let hdrTex = hdrSceneTex,
+              let pingTex = bloomPingTex,
+              let pongTex = bloomPongTex,
+              let drawable = view.currentDrawable,
+              let finalPassDesc = view.currentRenderPassDescriptor,
+              let cmdBuf = core.commandQueue.makeCommandBuffer() else {
+            return
+        }
+
+        // Advance shared spline & particle simulation once for this frame timestamp
+        core.stepSimulationIfNeeded(now: CACurrentMediaTime(), settings: settings)
+
+        let params = core.currentResolvedParams
+        let slot = core.currentFrameSlot
+        let aspect = Float(size.width / max(size.height, 1.0))
+        let brightnessMul = Float(settings.brightnessMultiplier)
+
+        // Resolve month & day/night blend
+        let (m1, m2, mBlend, dayMin, ndBlend) = core.resolveTimeAndMonth(settings: settings)
+        let effectiveNightDay: Float
+        if settings.colorMode == .originalPreset {
+            effectiveNightDay = (settings.selectedPresetName == "night" || settings.selectedPresetName == "black") ? 0.0 : 1.0
+        } else {
+            effectiveNightDay = ndBlend
+        }
+
+        let isCustom = (settings.colorMode == .customColor)
+        let customRGB = settings.customColorSIMD
+
+        var bgUniforms = MetalBackgroundUniforms(
+            color1: SIMD4<Float>(params.bgColor1, 1.0),
+            color2: SIMD4<Float>(params.bgColor2, 1.0),
+            color3: SIMD4<Float>(params.bgColor3, 1.0),
+            color4: SIMD4<Float>(params.bgColor4, 1.0),
+            customColor: SIMD4<Float>(customRGB, isCustom ? 1.0 : 0.0),
+            dayTime: dayMin,
+            nightTime: dayMin,
+            monthBlend: mBlend,
+            nightDayBlend: effectiveNightDay,
+            nightBrightness: params.nightWhitBias,
+            colourShader: Int32(params.colourShader),
+            exposure: params.exposure * brightnessMul,
+            whiteSqrRcp: 1.0 / max(params.whiteLevel * params.whiteLevel, 0.05)
+        )
+
+        // Camera & Model matrices (matching PS3 `BACKGROUND.mnu FOVY` & `LINE1.mnu POS/ANG`)
+        // Clamp extreme FOVY (e.g. welcome_1 uses 158 deg wide-angle) to safe perspective range
+        let fovyRad = simd_clamp(params.fovyDegrees, 40.0, 125.0) * (.pi / 180.0)
+        let projMatrix = Self.makePerspectiveMatrix(fovyRadians: fovyRad, aspect: aspect, nearZ: 0.2, farZ: 60.0)
+        let viewMatrix = matrix_identity_float4x4
+        let viewProj = projMatrix * viewMatrix
+
+        let rotAngle = params.angRotDegrees * (.pi / 180.0) * 0.35
+        let rotAxis = simd_length(params.angAxis) > 1e-4 ? simd_normalize(params.angAxis) : SIMD3<Float>(-1, 0, 0)
+        let rotMat = simd_matrix4x4(simd_quatf(angle: rotAngle, axis: rotAxis))
+        let transMat = Self.makeTranslationMatrix(SIMD3<Float>(0.0, params.pos.y * 0.42, params.pos.z))
+        let modelMatrix = transMat * rotMat
+
+        var waveUniforms = MetalWaveUniforms(
+            viewProjMatrix: viewProj,
+            modelMatrix: modelMatrix,
+            eyeWorld: SIMD4<Float>(0, 0, 0, 1),
+            hgradLeft: SIMD4<Float>(params.bgColor3, 1.0),
+            hgradRight: SIMD4<Float>(params.bgColor4, 1.0),
+            spacing: params.spacing,
+            thinness: params.thinness,
+            brightness: params.brightness * brightnessMul,
+            mipmapBias: params.mipmapBias,
+            fresnel: params.fresnel * brightnessMul,
+            falloff: params.falloff,
+            lineShader: Int32(params.lineShader),
+            time: core.accumulatedTime
+        )
+
+        // ====================================================================
+        // PASS 1: Render HDR Scene (Background + Crossing Silk Waves + Particles)
+        // ====================================================================
+        let hdrPass = MTLRenderPassDescriptor()
+        hdrPass.colorAttachments[0].texture = hdrTex
+        hdrPass.colorAttachments[0].loadAction = .clear
+        hdrPass.colorAttachments[0].storeAction = .store
+        hdrPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: hdrPass) {
+            // 1A. Dynamic PS3 Background
+            enc.setRenderPipelineState(core.backgroundPipeline)
+            enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+            enc.setFragmentTexture(core.monthDayTextures[m1 - 1], index: 0)
+            enc.setFragmentTexture(core.monthDayTextures[m2 - 1], index: 1)
+            enc.setFragmentTexture(core.monthNightTextures[m1 - 1], index: 2)
+            enc.setFragmentTexture(core.monthNightTextures[m2 - 1], index: 3)
+            enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+            // 1B. B-Spline FFD Silk Waves (Additive HDR energy accumulation)
+            enc.setRenderPipelineState(core.wavePipeline)
+            enc.setCullMode(.none) // Ribbon folds are double-sided translucent caustic sheets!
+            enc.setVertexBuffer(core.vertexBuffers[slot], offset: 0, index: 0)
+            enc.setVertexBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 1)
+            enc.setFragmentBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 0)
+            enc.setFragmentTexture(core.stripesTex, index: 0)
+            enc.setFragmentTexture(core.fresLutTex, index: 1)
+            enc.setFragmentTexture(core.fresLut1Tex, index: 2)
+            enc.setFragmentSamplerState(core.linearRepeatSampler, index: 0)
+            enc.setFragmentSamplerState(core.linearClampSampler, index: 1)
+            enc.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: core.splineSim.indices.count,
+                indexType: .uint32,
+                indexBuffer: core.indexBuffer,
+                indexBufferOffset: 0
+            )
+
+            // 1C. Iridescent Bokeh Particles
+            if settings.showParticles && params.particleGlobalAlpha > 0.01 {
+                var ptUniforms = MetalParticleUniforms(
+                    viewMatrix: viewMatrix,
+                    viewProjMatrix: viewProj,
+                    spotPos: SIMD4<Float>(params.spotPos, 1.0),
+                    camPos: SIMD4<Float>(0, 0, 0, 1),
+                    sizeParams: SIMD4<Float>(
+                        params.sizeNear,
+                        params.sizeMiddle,
+                        params.sizeFar,
+                        params.particleGlobalAlpha * brightnessMul
+                    ),
+                    focusNear: SIMD4<Float>(
+                        params.nearFocus,
+                        params.nearFocusDist,
+                        params.nearFocusPow,
+                        params.nearDarkness
+                    ),
+                    focusFar: SIMD4<Float>(
+                        params.farFocus,
+                        params.farFocusDist,
+                        params.farFocusPow,
+                        params.farDarkness
+                    ),
+                    shadeParams: SIMD4<Float>(
+                        params.specularPower,
+                        params.specularCoeff,
+                        params.lambertCoeff,
+                        params.particleExposure
+                    ),
+                    extraParams: SIMD4<Float>(
+                        params.iridescentExp,
+                        params.particleFresnel,
+                        params.particleGlare,
+                        aspect
+                    )
+                )
+
+                enc.setRenderPipelineState(core.particlePipeline)
+                enc.setVertexBuffer(core.particleBuffers[slot], offset: 0, index: 0)
+                enc.setVertexBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 1)
+                enc.setFragmentBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 0)
+                enc.setFragmentTexture(core.iridescentTex, index: 0)
+                enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
+                enc.drawPrimitives(
+                    type: .triangleStrip,
+                    vertexStart: 0,
+                    vertexCount: 4,
+                    instanceCount: core.particleSim.maxParticles
+                )
+            }
+
+            enc.endEncoding()
+        }
+
+        // ====================================================================
+        // PASS 2: Chromatic HDR Glare Extract & Separable Gaussian Blur
+        // ====================================================================
+        let bloomEnabled = settings.enableHDRGlare && params.glareEnabled
+        let whiteSqrRcp = 1.0 / max(params.whiteLevel * params.whiteLevel, 0.05)
+
+        if bloomEnabled {
+            let bloomW = Float(pingTex.width)
+            let bloomH = Float(pingTex.height)
+
+            // 2A. Bright Pass Extraction -> pingTex
+            var extractPost = MetalPostUniforms(
+                texelSize: SIMD2<Float>(1.0 / bloomW, 1.0 / bloomH),
+                blurDir: .zero,
+                exposure: min(params.exposure * brightnessMul, 2.2),
+                whiteSqrRcp: whiteSqrRcp,
+                glareLevel: min(params.glareLevel, 2.5),
+                glareThresh: min(params.glareThresh, 1.2),
+                gaussianRad: SIMD4<Float>(params.gaussianRad, 1.5 / 255.0),
+                time: core.accumulatedTime,
+                glareEnabled: 1,
+                pad: .zero
+            )
+
+            let pExtract = MTLRenderPassDescriptor()
+            pExtract.colorAttachments[0].texture = pingTex
+            pExtract.colorAttachments[0].loadAction = .dontCare
+            pExtract.colorAttachments[0].storeAction = .store
+            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pExtract) {
+                enc.setRenderPipelineState(core.glareExtractPipeline)
+                enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+                enc.setFragmentBytes(&extractPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
+                enc.setFragmentTexture(hdrTex, index: 0)
+                enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                enc.endEncoding()
+            }
+
+            // 2B. Horizontal Chromatic Gaussian Blur -> pongTex
+            extractPost.blurDir = SIMD2<Float>(1.0, 0.0)
+            let pBlurH = MTLRenderPassDescriptor()
+            pBlurH.colorAttachments[0].texture = pongTex
+            pBlurH.colorAttachments[0].loadAction = .dontCare
+            pBlurH.colorAttachments[0].storeAction = .store
+            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pBlurH) {
+                enc.setRenderPipelineState(core.gaussianBlurPipeline)
+                enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+                enc.setFragmentBytes(&extractPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
+                enc.setFragmentTexture(pingTex, index: 0)
+                enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                enc.endEncoding()
+            }
+
+            // 2C. Vertical Chromatic Gaussian Blur -> pingTex
+            extractPost.blurDir = SIMD2<Float>(0.0, 1.0)
+            let pBlurV = MTLRenderPassDescriptor()
+            pBlurV.colorAttachments[0].texture = pingTex
+            pBlurV.colorAttachments[0].loadAction = .dontCare
+            pBlurV.colorAttachments[0].storeAction = .store
+            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pBlurV) {
+                enc.setRenderPipelineState(core.gaussianBlurPipeline)
+                enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+                enc.setFragmentBytes(&extractPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
+                enc.setFragmentTexture(pongTex, index: 0)
+                enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                enc.endEncoding()
+            }
+        }
+
+        // ====================================================================
+        // PASS 3: Reinhard Extended Tone Mapping + Glare + PS3 Noise Dither
+        // ====================================================================
+        var finalPost = MetalPostUniforms(
+            texelSize: SIMD2<Float>(1.0 / Float(width), 1.0 / Float(height)),
+            blurDir: .zero,
+            exposure: min(params.exposure * brightnessMul, 2.2),
+            whiteSqrRcp: whiteSqrRcp,
+            glareLevel: min(params.glareLevel, 2.2) * 0.55,
+            glareThresh: params.glareThresh,
+            gaussianRad: SIMD4<Float>(params.gaussianRad, 1.5 / 255.0),
+            time: core.accumulatedTime,
+            glareEnabled: bloomEnabled ? 1 : 0,
+            pad: .zero
+        )
+
+        if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: finalPassDesc) {
+            enc.setRenderPipelineState(core.compositePipeline)
+            enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&finalPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
+            enc.setFragmentTexture(hdrTex, index: 0)
+            enc.setFragmentTexture(pingTex, index: 1)
+            enc.setFragmentTexture(core.noiseTex, index: 2)
+            enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
+            enc.setFragmentSamplerState(core.linearRepeatSampler, index: 1)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            enc.endEncoding()
+        }
+
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+    }
+
+    // MARK: - Matrix Utilities (Right-Handed Camera Looking Down -Z, Metal NDC Z in [0, 1])
+
+    private static func makePerspectiveMatrix(fovyRadians: Float, aspect: Float, nearZ: Float, farZ: Float) -> simd_float4x4 {
+        let ys = 1.0 / tanf(fovyRadians * 0.5)
+        let xs = ys / max(aspect, 0.01)
+        let zs = farZ / (nearZ - farZ)
+        return simd_float4x4(columns: (
+            SIMD4<Float>(xs, 0,  0,   0),
+            SIMD4<Float>(0,  ys, 0,   0),
+            SIMD4<Float>(0,  0,  zs, -1),
+            SIMD4<Float>(0,  0,  zs * nearZ, 0)
+        ))
+    }
+
+    private static func makeTranslationMatrix(_ t: SIMD3<Float>) -> simd_float4x4 {
+        simd_float4x4(columns: (
+            SIMD4<Float>(1, 0, 0, 0),
+            SIMD4<Float>(0, 1, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(t.x, t.y, t.z, 1)
+        ))
+    }
+}
