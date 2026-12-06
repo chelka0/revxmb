@@ -368,101 +368,108 @@ fragment float4 wave_fragment(
     float atten = (abs(dot(E, in.viewNrm3)) * invPosLen) * u.mipmapBias;
 
     // Screen-space geometric / specular anti-aliasing + soft PS3 silhouette rim diffusion:
-    // Use smooth screen-space derivative width (`0.012..0.11`) so grazing edges and outer wave contours
-    // feather softly into the background like the PS3 reference (`image-1.png`), while preserving glossy sheen!
+    // Tight enough (`0.008..0.085`) so glossy fold crests gleam like polished blown glass (`image-2..9.png`),
+    // while `silhouetteFeather` keeps extreme outer borders velvety-soft (`image-1.png`)!
     float dEdotN = length(float2(dfdx(signedEdotN), dfdy(signedEdotN)));
     float3 dNdx = dfdx(N);
     float3 dNdy = dfdy(N);
     float nrmRough = sqrt(max(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.0));
-    float aaWidth = clamp(dEdotN * 0.72 + nrmRough * 0.35, 0.012, 0.11);
+    float aaWidth = clamp(dEdotN * 0.60 + nrmRough * 0.28, 0.008, 0.085);
 
     // Smooth hyperbolic `sqrt(x^2 + sigma^2)` softens silhouette edges (`signedEdotN == 0`) so outer wave borders
     // never terminate in a hard step!
-    float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.48);
+    float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.36);
 
-    // Soft grazing silhouette rolloff: right at the extreme geometric silhouette (`|E·N| < 0.035`), gently taper
+    // Soft grazing silhouette rolloff: right at the extreme geometric silhouette (`|E·N| < 0.032`), gently taper
     // energy so folded/turning wave borders have a velvety optical halo instead of a hard cut edge.
-    float silhouetteFeather = smoothstep(0.0, 0.038 + aaWidth * 0.35, absEdotN + 0.010);
+    float silhouetteFeather = smoothstep(0.0, 0.034 + aaWidth * 0.32, absEdotN + 0.009);
 
     // Anti-aliased longitudinal 408-thread silk/glass micro-fibers (`freslutstripes.png`, `_Spacing = 407.658`):
+    // Subtle satin micro-grain (`0.38`) so reflections look like ultra-smooth liquid glass/silk (`image-4,6,9`)!
     float rawCoord = in.tex0.x * u.spacing;
     float fracStripe = fract(rawCoord);
     float uStripe = (u.thinness < 0.999)
         ? saturate((fracStripe - u.thinness) / max(1.0 - u.thinness, 1e-4))
         : fracStripe;
     float pxFreq = length(float2(dfdx(rawCoord), dfdy(rawCoord)));
-    float mipFade = exp(-1.60 * pxFreq * pxFreq);
-    float attenFade = saturate((atten - 0.04) / 0.40);
+    float mipFade = exp(-1.85 * pxFreq * pxFreq);
+    float attenFade = saturate((atten - 0.04) / 0.42);
     float stripeLut = stripesTex.sample(linearRepeat, float2(uStripe, 0.5)).r;
-    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.62);
+    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.38);
 
     // 3-tap filtered sample of authentic PS3 `SHADER = 1` LUT (`freslut1.png`, 512x1):
-    float lutCoord = saturate(smoothAbsEdotN * 0.80);
-    float lutSpread = clamp(aaWidth * 0.32, 0.005, 0.042);
+    float lutCoord = saturate(smoothAbsEdotN * 0.86);
+    float lutSpread = clamp(aaWidth * 0.26, 0.004, 0.032);
     float4 flC = fresLut1Tex.sample(linearClamp, float2(lutCoord, 0.5));
     float4 flL = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord - lutSpread), 0.5));
     float4 flR = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord + lutSpread), 0.5));
-    float4 fl = flC * 0.52 + (flL + flR) * 0.24;
+    float4 fl = flC * 0.56 + (flL + flR) * 0.22;
 
     // Smooth high-curvature limiter (`causticAA`) prevents hotspot spikes where folds twist tightly
-    float causticAA = 1.0 / (1.0 + aaWidth * 3.2);
+    float causticAA = 1.0 / (1.0 + aaWidth * 2.6);
 
-    // Dielectric Thin-Glass / Liquid-Crystal Gloss & Specular Augmentation:
-    // 1) Schlick dielectric glass Fresnel (`(1 - |E·N|)^5`) + clearcoat reflection keeps front-facing
-    //    interiors crystal-clear (`body = 0.006`) while curved surfaces gleam like thin blown glass!
+    // High-Contrast PS3 Liquid-Glass / Satin Clearcoat Gloss (`image-2..9.png`):
+    // 1) Deep hollow dark-glass interiors (`body = 0.0018`) juxtaposed with steep dielectric Fresnel (`^4.5`)
+    //    and broad silky specular lobes + razor-smooth clearcoat highlights running along internal S-folds!
     float oneMinusCos = saturate(1.0 - smoothAbsEdotN);
     float oneMinusCos2 = oneMinusCos * oneMinusCos;
-    float glassFresnel = 0.02 + 0.98 * (oneMinusCos2 * oneMinusCos2 * oneMinusCos);
+    float oneMinusCos4 = oneMinusCos2 * oneMinusCos2;
+    float glassFresnel = 0.008 + 0.992 * (oneMinusCos4 * sqrt(max(oneMinusCos, 1e-4)));
 
-    // 2) View-space environment reflection (`R = reflect(E, N)`) + 3-light studio clearcoat specular:
+    // 2) View-space tubular studio softbox reflection (`R = reflect(E, N)`) + silky anisotropic fold sheen:
+    //    Creates those long, liquid-smooth pearlescent reflection bands gliding along the wave (`image-4,6,9`)!
     float3 V = -E;
     float3 R = reflect(E, N);
-    float envHorizon = exp2(-16.0 * R.y * R.y) * saturate(0.55 + 0.45 * R.x);
-    float envSky = pow(saturate(R.y * 0.65 + 0.35), 4.0);
-    float clearcoatEnv = (envHorizon * 0.10 + envSky * 0.04) * (0.18 + 0.82 * glassFresnel);
+    float envHorizon = exp2(-22.0 * (R.y - 0.05) * (R.y - 0.05)) * saturate(0.62 + 0.38 * R.x);
+    float envUpperRibbon = exp2(-34.0 * (R.y - 0.34) * (R.y - 0.34));
+    float envLowerRim = exp2(-28.0 * (R.y + 0.30) * (R.y + 0.30)) * 0.72;
+    float clearcoatEnv = (envHorizon * 0.19 + envUpperRibbon * 0.14 + envLowerRim * 0.11) * (0.14 + 0.86 * glassFresnel);
 
-    float3 H1 = normalize(V + float3(0.46, -0.34, 0.82));
-    float3 H2 = normalize(V + float3(-0.28, 0.62, 0.73));
-    float3 H3 = normalize(V + float3(0.12, 0.16, 0.98));
+    float3 H1 = normalize(V + float3(0.42, -0.30, 0.86));
+    float3 H2 = normalize(V + float3(-0.24, 0.58, 0.78));
+    float3 H3 = normalize(V + float3(0.08, 0.20, 0.98));
     float ndh1 = abs(dot(N, H1));
     float ndh2 = abs(dot(N, H2));
     float ndh3 = abs(dot(N, H3));
 
-    // Glossy glass sheen + mirror clearcoat reflections (balanced so single layers gleam without hotspot blowout)
-    float specGloss = pow(ndh1, 32.0) * 0.085 + pow(ndh2, 24.0) * 0.048 + pow(ndh3, 18.0) * 0.026;
-    float specMirror = (pow(ndh1, 165.0) * 0.18 + pow(ndh2, 130.0) * 0.095 + pow(ndh3, 280.0) * 0.10) * causticAA;
-    float glassSpec = (specGloss + specMirror + clearcoatEnv) * (0.38 + 0.62 * oneMinusCos) * mix(0.90, 1.12, stripe);
+    // Dual-lobe liquid-satin sheen (`pow 42..56`) + crisp wet-glass mirror clearcoat (`pow 190..360`)
+    float specSatin = pow(ndh1, 44.0) * 0.145 + pow(ndh2, 36.0) * 0.090 + pow(ndh3, 28.0) * 0.055;
+    float specMirror = (pow(ndh1, 210.0) * 0.30 + pow(ndh2, 165.0) * 0.165 + pow(ndh3, 360.0) * 0.185) * causticAA;
+    float glassSpec = (specSatin + specMirror + clearcoatEnv) * (0.28 + 0.72 * oneMinusCos) * mix(0.94, 1.06, stripe);
 
-    // Soft optical glass fold-edge refraction line (`smoothAbsEdotN ≈ 0.055`)
-    float foldDelta = (smoothAbsEdotN - 0.055) / 0.046;
+    // Crisp, silky optical glass fold-crest caustic (`smoothAbsEdotN ≈ 0.050`) + grazing sheen band (`≈ 0.13`)
+    float foldDelta = (smoothAbsEdotN - 0.050) / 0.038;
     float glassCausticLine = exp2(-foldDelta * foldDelta * 1.4427) * causticAA;
+    float sheenDelta = (smoothAbsEdotN - 0.125) / 0.095;
+    float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * 0.085;
 
     float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55);
     float vEdge = saturate(in.tex1.w) * silhouetteFeather;
 
-    // Balanced per-layer radiance for 3 overlapping wave sheets + hardware soft-knee overlap compression!
-    float body = 0.006 * pow(saturate(1.0 - smoothAbsEdotN * 0.95), 1.75) * mix(0.88, 1.12, stripe);
-    float rim = u.fresnel * (pow(fl.b, 1.95) * 0.23 + glassFresnel * 0.145);
-    float caustic = u.brightness * (fl.r * 0.145 * causticAA + glassCausticLine * 0.075);
-    float specContribution = (0.55 + 0.40 * u.brightness) * glassSpec;
+    // Ultra-transparent dark interior (`body = 0.0018`) + rich glossy rim, caustic ridge, and wet clearcoat!
+    // That dark-core vs bright-crest ratio is the exact optical signature of `image-2..9.png`!
+    float body = 0.0018 * pow(oneMinusCos, 2.6) * mix(0.92, 1.08, stripe);
+    float rim = u.fresnel * (pow(fl.b, 2.35) * 0.255 + glassFresnel * 0.195 + satinFoldSheen);
+    float caustic = u.brightness * (fl.r * 0.175 * causticAA + glassCausticLine * 0.115);
+    float specContribution = (0.68 + 0.48 * u.brightness) * glassSpec;
 
     float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
     float specVal = specContribution * falloffFac * vEdge * u.radianceGain;
 
     // Exact `LinesController.vpo` + `LinesControllerQuin.fpo` horizontal tint (`abs(hgradcol) * wave_val`),
-    // paired with pearlescent dielectric white highlight (`mix(hgradCol, white, 0.66)`) on glossy reflections:
+    // paired with pearlescent dielectric white clearcoat highlight (`mix(hgradCol, white, 0.78)`) for wet gloss:
     float3 hgradCol = abs(mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenX));
-    float3 glassHighlightTint = mix(hgradCol, float3(1.0, 1.0, 1.0), 0.66);
-    float causticWhiteness = saturate(fl.r * 0.42 + glassCausticLine * 0.28);
+    float3 glassHighlightTint = mix(hgradCol, float3(1.0, 1.0, 1.0), 0.78);
+    float causticWhiteness = saturate(fl.r * 0.48 + glassCausticLine * 0.38);
     float3 baseTint = mix(hgradCol, glassHighlightTint, causticWhiteness);
     float3 hdrWave = max(waveVal * baseTint + specVal * glassHighlightTint, 0.0);
 
     // Self-attenuating optical overlap alpha (`aOverlap`):
-    // Paired with pipeline blend `dst = dst * (1 - aOverlap) + hdrWave`, a single wave layer transmits ~97%
-    // of background sky, while 2–3 intersecting/overlapping wave layers smoothly compress each other's stacked
-    // caustic brightness by ~35–48% — completely eliminating harsh white blowouts at layer junctions!
+    // Paired with pipeline blend `dst = dst * (1 - aOverlap) + hdrWave`, front-facing hollow interiors have
+    // ~0 alpha (100% crystal-clear dark glass!), while 2–3 intersecting glossy crests attenuate each other
+    // smoothly so crossings never blow out to flat white!
     float totalEnergy = waveVal + specVal;
-    float overlapAlpha = clamp(totalEnergy * 0.58, 0.0, 0.44);
+    float overlapAlpha = clamp(totalEnergy * 0.56, 0.0, 0.45);
 
     return float4(hdrWave, overlapAlpha);
 }
@@ -472,13 +479,12 @@ fragment float4 wave_only_composite_fragment(
     texture2d<float> waveAccumTex [[texture(0)]],
     sampler linearClamp [[sampler(0)]]
 ) {
-    // Soft-knee optical glass compression across overlapping wave layers (`W / (1 + k * W)`):
-    // - Single wave layer (`W ≈ 0.15`): `0.15 / 1.13 = 0.133` (~90% untouched glossy brilliance!)
-    // - 3–4 stacked/interwoven wave junctions (`W ≈ 1.40`): `1.40 / 2.26 = 0.62` (smoothly compressed,
-    //   preserving rich color hue and translucent glass depth with ZERO harsh white blowout!)
+    // Gloss-preserving soft-knee optical glass compression across overlapping wave layers:
+    // - Keeps hollow interiors deep & crystal-clear, lets single glossy crests shine crisply (`~92%` preserved),
+    //   and smoothly rolls off 3-layer crossings so specular highlights stay silky without harsh white clipping!
     float3 w = max(waveAccumTex.sample(linearClamp, in.uv).rgb, 0.0);
     float peak = max(w.r, max(w.g, w.b));
-    float3 compressed = w / (1.0 + 0.95 * peak + 0.38 * w);
+    float3 compressed = w / (1.0 + 0.74 * peak + 0.30 * w);
     return float4(compressed, 0.0);
 }
 

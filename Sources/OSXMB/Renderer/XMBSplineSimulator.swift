@@ -42,41 +42,41 @@ public final class XMBSplineSimulator {
     }
 
     private static let layerSpecs: [SheetLayerSpec] = [
-        // Sheet 0: Primary hero PS3 XMB liquid-glass silk ribbon
+        // Sheet 0: Primary hero PS3 XMB liquid-glass silk ribbon (cohesive thick core)
         SheetLayerSpec(
             phaseOffset: 0.0,
             speedScale: 1.00,
             twistSign: 1.0,
             yOffset: 0.00,
             zOffset: 0.00,
-            heightScale: 1.00,
-            foldScale: 1.00,
+            heightScale: 0.92,
+            foldScale: 0.95,
             ffdPhaseShift: 0.0,
-            radianceWeight: 0.66
+            radianceWeight: 0.72
         ),
-        // Sheet 1: Secondary counter-twisting glossy veil (weaving smoothly across primary in 3D depth)
+        // Sheet 1: Tightly bound counter-twisting inner glass tube/pleat (locked to primary spine!)
         SheetLayerSpec(
-            phaseOffset: 2.15,
-            speedScale: 0.84,
+            phaseOffset: 1.85,
+            speedScale: 0.96,
             twistSign: -1.0,
-            yOffset: 0.05,
-            zOffset: -0.32,
-            heightScale: 0.90,
-            foldScale: 0.92,
-            ffdPhaseShift: 1.35,
-            radianceWeight: 0.50
+            yOffset: 0.015,
+            zOffset: -0.14,
+            heightScale: 0.80,
+            foldScale: 0.86,
+            ffdPhaseShift: 0.18,
+            radianceWeight: 0.54
         ),
-        // Sheet 2: Tertiary wide atmospheric gossamer aura layer (slower, broader, soft depth envelope)
+        // Sheet 2: Cohesive outer satin/glass sheath (wraps around the same core without drifting apart!)
         SheetLayerSpec(
-            phaseOffset: 4.35,
-            speedScale: 0.70,
+            phaseOffset: 3.70,
+            speedScale: 0.92,
             twistSign: 1.0,
-            yOffset: -0.06,
-            zOffset: 0.28,
-            heightScale: 1.12,
-            foldScale: 0.82,
-            ffdPhaseShift: 2.75,
-            radianceWeight: 0.40
+            yOffset: -0.018,
+            zOffset: 0.13,
+            heightScale: 0.96,
+            foldScale: 0.76,
+            ffdPhaseShift: 0.34,
+            radianceWeight: 0.44
         )
     ]
 
@@ -273,11 +273,10 @@ public final class XMBSplineSimulator {
         initialized = true
     }
 
-    /// Multi-folded PS3 `lines.qrc.ori` (`LINE1.mnu`) gossamer silk ribbon manifold for each wave layer:
-    /// - Smooth, rounded C- and S-pleats in `(Y, Z)` space (no longitudinal `X` foldback kinks that could pinch
-    ///   surface tangents into razor-sharp creases).
-    /// - Each of the 3 wave layers has its own harmonic phase, twist direction, height scale, and Z-depth lane
-    ///   so multiple translucent wave veils flow and cross smoothly in 3D space.
+    /// Multi-folded PS3 `lines.qrc.ori` (`LINE1.mnu`) cohesive thick silk-glass tube manifold:
+    /// - Keeps all 3 layers tightly bound around a single cohesive wave spine (never sprawling across the screen!),
+    ///   forming a sleek, thick, rolled tubular silk-glass wave (`image-2..9.png`) with gentle left flare and
+    ///   smooth internal helical pleats that glide along the core.
     @inline(__always)
     private static func targetClothPoint(
         u: Float,
@@ -286,29 +285,29 @@ public final class XMBSplineSimulator {
         spec: SheetLayerSpec,
         sheetIndex: Int
     ) -> SIMD3<Float> {
-        let uFunnel = max(u - 0.225, 0.0) / 0.098
+        let uFunnel = max(u - 0.225, 0.0) / 0.095
         let leftFunnel = expf(-(uFunnel * uFunnel))
 
         let sheetShift = Float(sheetIndex - 1)
-        let throatCenter: Float = 0.378 + sheetShift * 0.032
-        let uThroat = (u - throatCenter) / 0.092
+        let throatCenter: Float = 0.378 + sheetShift * 0.020
+        let uThroat = (u - throatCenter) / 0.095
         let throat = expf(-(uThroat * uThroat))
 
-        let uMid = (u - 0.52) / 0.15
+        let uMid = (u - 0.54) / 0.16
         let midPinch = expf(-(uMid * uMid))
 
-        let rightTaper = max(u - 0.72, 0.0) / 0.28
+        let rightTaper = max(u - 0.74, 0.0) / 0.26
         let sv = 2.0 * v - 1.0
 
-        // Base ribbon span scaled per wave layer
-        let streamHalfH = (0.22 * (1.0 - 0.54 * throat - 0.15 * midPinch) - 0.04 * rightTaper) * spec.heightScale
-        let halfH = (1.55 * spec.heightScale) * leftFunnel + (1.0 - leftFunnel) * streamHalfH
+        // Compact, cohesive thick-wave cross-section (no giant left fan or runaway upper veil!)
+        let streamHalfH = (0.195 * (1.0 - 0.44 * throat - 0.12 * midPinch) - 0.035 * rightTaper) * spec.heightScale
+        let halfH = (0.68 * spec.heightScale) * leftFunnel + (1.0 - leftFunnel) * streamHalfH
 
-        // Smooth, wide-radius 3D S-folds across `v` (avoids high-frequency pinch singularities)
-        let twistAngle = spec.twistSign * (u * 3.9 - tPhase * 0.54) + 0.40 * sinf(tPhase * 0.22 + u * 2.4)
-        let foldPhase1 = v * (.pi * 2.75) - twistAngle
-        let foldPhase2 = v * (.pi * 4.15) + spec.twistSign * (u * 5.4 - tPhase * 0.78)
-        let foldPhase3 = (v - 0.5) * (.pi * 1.95) + sinf(tPhase * 0.35 - u * 2.8) * 1.15
+        // Smooth cylindrical/tubular S-folds across `v` (wide, glossy curvature like `image-4.png` & `image-9.png`)
+        let twistAngle = spec.twistSign * (u * 3.6 - tPhase * 0.52) + 0.32 * sinf(tPhase * 0.21 + u * 2.2)
+        let foldPhase1 = v * (.pi * 2.35) - twistAngle
+        let foldPhase2 = v * (.pi * 3.60) + spec.twistSign * (u * 4.8 - tPhase * 0.74)
+        let foldPhase3 = (v - 0.5) * (.pi * 1.85) + sinf(tPhase * 0.33 - u * 2.6) * 0.95
 
         let s1 = sinf(foldPhase1)
         let c1 = cosf(foldPhase1)
@@ -317,43 +316,43 @@ public final class XMBSplineSimulator {
         let s3 = sinf(foldPhase3)
         let c3 = cosf(foldPhase3)
 
-        let foldEnv = (1.0 - 0.62 * leftFunnel) * (0.54 + 0.46 * (1.0 - 0.38 * throat)) * spec.foldScale
+        let foldEnv = (1.0 - 0.50 * leftFunnel) * (0.58 + 0.42 * (1.0 - 0.32 * throat)) * spec.foldScale
 
-        let baseCrossY = halfH * (0.58 * sv + 0.42 * s3)
-        let multiFoldY = foldEnv * (0.22 * s1 + 0.105 * c2)
-        let leftFoldPhase = (v - 0.42) * .pi * 2.3 + (u - 0.20) * 9.5 + tPhase * 0.42
-        let leftInnerFold = leftFunnel * 0.38 * spec.foldScale * sinf(leftFoldPhase)
+        let baseCrossY = halfH * (0.60 * sv + 0.40 * s3)
+        let multiFoldY = foldEnv * (0.165 * s1 + 0.075 * c2)
+        let leftFoldPhase = (v - 0.44) * .pi * 2.1 + (u - 0.20) * 8.5 + tPhase * 0.40
+        let leftInnerFold = leftFunnel * 0.20 * spec.foldScale * sinf(leftFoldPhase)
 
-        // Longitudinal spine curve + gentle organic vertical wave undulation along `u`
-        let uRise = max(u - 0.42, 0.0) / 0.48
-        let uDip = (u - 0.54) / 0.14
-        let spineTravel = 0.095 * sinf(u * 4.8 - tPhase * 0.50 + spec.phaseOffset * 0.5)
-                        + 0.065 * cosf(u * 2.5 + tPhase * 0.28)
-        let spineBase = 0.24 * leftFunnel + 0.16 * (1.0 - leftFunnel) - 0.09 * expf(-(uDip * uDip))
-        let spineY = spineBase + 0.75 * powf(min(uRise, 1.15), 1.28) + spineTravel * (1.0 - 0.50 * leftFunnel) + spec.yOffset
+        // Cohesive gentle arch spine along `u` (shared closely across all 3 layers so they move as one thick wave!)
+        let uRise = max(u - 0.42, 0.0) / 0.50
+        let uDip = (u - 0.54) / 0.15
+        let spineTravel = 0.075 * sinf(u * 4.5 - tPhase * 0.48 + spec.phaseOffset * 0.18)
+                        + 0.048 * cosf(u * 2.4 + tPhase * 0.26)
+        let spineBase = 0.20 * leftFunnel + 0.16 * (1.0 - leftFunnel) - 0.07 * expf(-(uDip * uDip))
+        let spineY = spineBase + 0.58 * powf(min(uRise, 1.12), 1.24) + spineTravel * (1.0 - 0.45 * leftFunnel) + spec.yOffset
 
-        // Upper gossamer veil & smooth S-loop on the right (`u ≈ 0.72`)
-        let uVeil = max(u - 0.50, 0.0) / 0.50
-        let vVeil = (v - 0.84) / 0.14
-        let upperVeil = expf(-(vVeil * vVeil)) * powf(uVeil, 1.25) * (0.48 + 0.11 * sinf(tPhase * 0.31 + u * 2.8))
+        // Subtle, tucked-in upper crest & right S-fold (never detaches or sprawls vertically!)
+        let uVeil = max(u - 0.52, 0.0) / 0.48
+        let vVeil = (v - 0.82) / 0.15
+        let upperVeil = expf(-(vVeil * vVeil)) * powf(uVeil, 1.30) * (0.18 + 0.05 * sinf(tPhase * 0.30 + u * 2.6))
 
-        let sloopCenter: Float = 0.72 + sheetShift * 0.035
-        let uSloop = (u - sloopCenter) / 0.115
+        let sloopCenter: Float = 0.72 + sheetShift * 0.022
+        let uSloop = (u - sloopCenter) / 0.12
         let sloop = expf(-(uSloop * uSloop)) * spec.foldScale
-        let loopPhase = (v - 0.46) * .pi * 2.25 - (u - sloopCenter) * 6.2 + tPhase * 0.58
+        let loopPhase = (v - 0.46) * .pi * 2.05 - (u - sloopCenter) * 5.6 + tPhase * 0.55
         let loopS = sinf(loopPhase)
         let loopC = cosf(loopPhase - 0.35)
 
-        // Keep X strictly smooth (`dX/du > 0` everywhere) so triangles never self-pinch into jagged edges!
-        let px = u * 3.45 + 0.055 * foldEnv * s1 + 0.13 * sloop * loopS
+        // Strictly smooth monotonic X + cohesive Y + deep, rounded 3D tubular Z-volume (`0.50 * c1`)
+        let px = u * 3.45 + 0.045 * foldEnv * s1 + 0.095 * sloop * loopS
         let pyA = spineY + baseCrossY + leftInnerFold + upperVeil
-        let pyB = multiFoldY + sloop * 0.23 * loopC
+        let pyB = multiFoldY + sloop * 0.15 * loopC
         let py = pyA + pyB
 
-        // Smooth 3D Z-pleating + per-sheet depth separation (`spec.zOffset`)
-        let pzSlope = (0.72 - 0.34 * u) * v + 0.22 * u + 0.15 * c3 * (1.0 - 0.5 * leftFunnel)
-        let pzLeft = leftFunnel * 0.30 * cosf(v * .pi * 2.0 - tPhase * 0.36)
-        let pzFolds = foldEnv * (0.44 * c1 + 0.21 * s2) + sloop * 0.32 * loopS + spec.zOffset
+        // Deep rounded Z-depth (`c1`, `c3`) gives the wave its thick 3D blown-glass cylinder feel (`image-9.png`)!
+        let pzSlope = (0.64 - 0.30 * u) * v + 0.20 * u + 0.18 * c3 * (1.0 - 0.4 * leftFunnel)
+        let pzLeft = leftFunnel * 0.24 * cosf(v * .pi * 1.9 - tPhase * 0.35)
+        let pzFolds = foldEnv * (0.50 * c1 + 0.22 * s2) + sloop * 0.28 * loopS + spec.zOffset
         let pz = pzSlope + pzLeft + pzFolds
 
         return SIMD3<Float>(px, py, pz)
@@ -374,7 +373,8 @@ public final class XMBSplineSimulator {
         switch ffdMode {
         case 0:
             let tOff = t + 2400.0
-            let envU = (0.5 - v) * (1.0 - exp2f(-u * 1.442695))
+            // Keep FFD vertical v-fan compact (`0.22 * (0.5 - v)`) so the thick wave never stretches/sprawls vertically!
+            let envU = 0.22 * (0.5 - v) * (1.0 - exp2f(-u * 1.442695))
             let s1 = sinf(0.1 * tOff + 20.0)
             let s2 = sinf(0.1 * tOff)
             let d1 = u - 0.8333333 * (s1 + 0.2)
@@ -382,20 +382,20 @@ public final class XMBSplineSimulator {
             let g1 = exp2f(-14.42695 * d1 * d1)
             let g2 = exp2f(-72.13475 * d2 * d2)
             let waveMain = sinf(tOff * (1.0 - 0.8 * u) - 6.28 * u)
-            let waveRipple = sinf(15.7 * u - 0.13 * tOff - 2.0)
+            let waveRipple = 0.42 * sinf(15.7 * u - 0.13 * tOff - 2.0)
             let dx = 1.31 * u * u + 0.2 * u
-            let dy = waveRipple + envU * waveMain + (g2 - 0.15 * g1)
-            let dz = 0.22 * sinf(1.2 * t - 12.56637 * u) * (1.0 - 0.8 * u)
+            let dy = waveRipple + envU * waveMain + 0.34 * (g2 - 0.15 * g1)
+            let dz = 0.26 * sinf(1.2 * t - 12.56637 * u) * (1.0 - 0.75 * u)
             return SIMD3<Float>(dx, dy, dz)
 
         case 2:
             let expU = exp2f((u - 0.5) * 1.442695)
             let sig = ((expU - 1.0) / (expU + 1.0)) * 0.24 + 0.24
             let decay = exp2f(-0.0001442695 * max(t, 0.0))
-            let amp = sig * (sinf(2.0 * t) + 3.0) * decay
+            let amp = sig * (sinf(2.0 * t) + 2.4) * decay * 0.48
             let dx = 1.3 * u * u + 0.2 * u
-            let dy = amp * sinf(7.85 * u - 2.5 * t - 1.25) + 0.35 * sinf(0.32 * t)
-            let dz = 0.28 * sinf(1.2 * t - 6.2831853 * w + param1 * 0.2) * (1.0 - 0.5 * u)
+            let dy = amp * sinf(7.85 * u - 2.5 * t - 1.25) + 0.22 * sinf(0.32 * t)
+            let dz = 0.30 * sinf(1.2 * t - 6.2831853 * w + param1 * 0.2) * (1.0 - 0.5 * u)
             return SIMD3<Float>(dx, dy, dz)
 
         case 3:
@@ -405,27 +405,28 @@ public final class XMBSplineSimulator {
             let d2 = u - s2
             let g1 = exp2f(-14.42695 * d1 * d1)
             let g2 = exp2f(-72.13475 * d2 * d2)
-            let envV = (0.5 - v) * (1.0 - exp2f(-u * 1.442695))
+            let envV = 0.22 * (0.5 - v) * (1.0 - exp2f(-u * 1.442695))
             let tHalf = 0.5 * t
             let phase = tHalf * (1.0 - 0.8 * u) - 6.2831853 * u
             let dx = 1.2 * u * u
-            let dy = envV * sinf(phase) + (g2 - 0.15 * g1) + 0.32 * sinf(0.22 * t)
-            let dz = 0.24 * cosf(phase + 3.1415927 * w)
+            let dy = envV * sinf(phase) + 0.34 * (g2 - 0.15 * g1) + 0.20 * sinf(0.22 * t)
+            let dz = 0.26 * cosf(phase + 3.1415927 * w)
             return SIMD3<Float>(dx, dy, dz)
 
         default:
             let expU = exp2f((u - 0.5) * 1.442695)
             let sig = ((expU - 1.0) / (expU + 1.0)) * 0.24 + 0.24
-            let amp = sig * (sinf(2.0 * t) + 3.0)
+            let amp = sig * (sinf(2.0 * t) + 2.4) * 0.46
             let du = u - 0.8333333 * (sinf(0.1 * t) + 0.2)
             let g2 = exp2f(-72.13475 * du * du)
 
             let dx = 1.3 * u * u + 0.2 * u - 0.15
             let dyWave = amp * sinf(7.85 * u - 2.5 * t - 1.25)
-            let dyGlobal = sinf(0.25 * t)
-            let dyDepthTwist = sinf(t - 6.28 * w)
-            let dy = dyWave + dyGlobal + g2 + dyDepthTwist
-            let dz = 0.24 * (1.0 - 0.65 * u) * sinf(1.15 * t - 9.424778 * u + 3.1415927 * v)
+            let dyGlobal = 0.22 * sinf(0.25 * t)
+            // Tamed depth-twist in Y so front & back pleats of the tube don't shear apart across the screen!
+            let dyDepthTwist = 0.24 * sinf(t - 4.2 * w)
+            let dy = dyWave + dyGlobal + 0.32 * g2 + dyDepthTwist
+            let dz = 0.28 * (1.0 - 0.60 * u) * sinf(1.15 * t - 9.424778 * u + 3.1415927 * v)
             return SIMD3<Float>(dx, dy, dz)
         }
     }
@@ -528,11 +529,12 @@ public final class XMBSplineSimulator {
         }
 
         if clampedDt > 1e-6 {
-            let springK = 5.5 + params.tension * 6.0
-            let neighborK: Float = 3.6 + params.tension * 2.2
-            let rawDamp = min(max(params.damping * 120.0, 0.020), 0.12)
+            let springK = 6.2 + params.tension * 6.5
+            let neighborK: Float = 3.8 + params.tension * 2.4
+            let rawDamp = min(max(params.damping * 120.0, 0.024), 0.14)
             let dampFactor = powf(1.0 - rawDamp, clampedDt * 60.0)
-            let pertAmp = params.perturbation * 0.20
+            // Keep vertical cloth perturbation subtle so presets with higher PERTURBATION don't splay the wave open
+            let pertAmp = min(params.perturbation * 0.11, 0.045)
 
             for s in 0..<sheetCount {
                 let spec = Self.layerSpecs[s]
@@ -604,8 +606,8 @@ public final class XMBSplineSimulator {
                 let rawDisp = sampleFFDLattice(sheet: s, normPos: norm)
 
                 let uRamp = min(max((norm.x - 0.12) / 0.42, 0.0), 1.0)
-                let ffdYGain: Float = 0.40 + 0.30 * uRamp
-                let centeredDispY = (rawDisp.y - 0.36) * ffdYGain
+                let ffdYGain: Float = 0.28 + 0.20 * uRamp
+                let centeredDispY = (rawDisp.y - 0.18) * ffdYGain
                 let disp = SIMD3<Float>(rawDisp.x, centeredDispY, rawDisp.z)
 
                 let combined: SIMD3<Float> = norm + disp
