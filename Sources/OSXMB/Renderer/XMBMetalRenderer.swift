@@ -68,7 +68,8 @@ public final class XMBSharedGPUCore {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
 
-    // Render pipelines
+    // Render pipelines + MSAA capability
+    public let hdrSampleCount: Int
     fileprivate let backgroundPipeline: MTLRenderPipelineState
     fileprivate let wavePipeline: MTLRenderPipelineState
     fileprivate let particlePipeline: MTLRenderPipelineState
@@ -162,19 +163,23 @@ public final class XMBSharedGPUCore {
         repeatDesc.tAddressMode = .repeat
         self.linearRepeatSampler = dev.makeSamplerState(descriptor: repeatDesc)!
 
-        // Build Pipelines
+        // Build Pipelines (with hardware 4x MSAA on the HDR scene pass for razor-free wave silhouette anti-aliasing!)
         let hdrFormat: MTLPixelFormat = .rgba16Float
         let displayFormat: MTLPixelFormat = .bgra8Unorm
+        let msaaSamples: Int = dev.supportsTextureSampleCount(4) ? 4 : (dev.supportsTextureSampleCount(2) ? 2 : 1)
+        self.hdrSampleCount = msaaSamples
 
         func makePipe(
             vertex: String,
             fragment: String,
             colorFormat: MTLPixelFormat,
-            additive: Bool = false
+            additive: Bool = false,
+            sampleCount: Int = 1
         ) -> MTLRenderPipelineState? {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = library.makeFunction(name: vertex)
             desc.fragmentFunction = library.makeFunction(name: fragment)
+            desc.rasterSampleCount = sampleCount
             desc.colorAttachments[0].pixelFormat = colorFormat
             if additive {
                 // Exact PS3 additive energy accumulation for silk waves & bokeh particles!
@@ -189,9 +194,9 @@ public final class XMBSharedGPUCore {
             return try? dev.makeRenderPipelineState(descriptor: desc)
         }
 
-        guard let bgPipe = makePipe(vertex: "fs_quad_vertex", fragment: "background_fragment", colorFormat: hdrFormat),
-              let wvPipe = makePipe(vertex: "wave_vertex", fragment: "wave_fragment", colorFormat: hdrFormat, additive: true),
-              let ptPipe = makePipe(vertex: "particle_vertex", fragment: "particle_fragment", colorFormat: hdrFormat, additive: true),
+        guard let bgPipe = makePipe(vertex: "fs_quad_vertex", fragment: "background_fragment", colorFormat: hdrFormat, sampleCount: msaaSamples),
+              let wvPipe = makePipe(vertex: "wave_vertex", fragment: "wave_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples),
+              let ptPipe = makePipe(vertex: "particle_vertex", fragment: "particle_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples),
               let glPipe = makePipe(vertex: "fs_quad_vertex", fragment: "glare_extract_fragment", colorFormat: hdrFormat),
               let gbPipe = makePipe(vertex: "fs_quad_vertex", fragment: "gaussian_blur_fragment", colorFormat: hdrFormat),
               let cmPipe = makePipe(vertex: "fs_quad_vertex", fragment: "composite_tonemap_fragment", colorFormat: displayFormat)
@@ -240,7 +245,7 @@ public final class XMBSharedGPUCore {
         self.pointTex = loadTex("textures/particles/point.png")
 
         // Initialize Spline & Particle simulators + triple-buffered dynamic Metal buffers
-        self.splineSim = XMBSplineSimulator(numU: 256, numV: 128)
+        self.splineSim = XMBSplineSimulator(numU: 320, numV: 160)
         self.particleSim = XMBParticleSystem(maxParticles: 900)
 
         let idxBytes = splineSim.indices.count * MemoryLayout<UInt32>.stride
@@ -471,7 +476,8 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
     private let core: XMBSharedGPUCore
     private let settings: XMBSettings
 
-    // Per-view offscreen HDR & Half-Res Bloom render targets
+    // Per-view offscreen HDR (4x MSAA + resolved) & Half-Res Bloom render targets
+    private var hdrMsaaTex: MTLTexture?
     private var hdrSceneTex: MTLTexture?
     private var bloomPingTex: MTLTexture?
     private var bloomPongTex: MTLTexture?
@@ -511,6 +517,22 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         hdrDesc.usage = [.renderTarget, .shaderRead]
         hdrDesc.storageMode = .private
         hdrSceneTex = core.device.makeTexture(descriptor: hdrDesc)
+
+        if core.hdrSampleCount > 1 {
+            let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float,
+                width: width,
+                height: height,
+                mipmapped: false
+            )
+            msaaDesc.textureType = .type2DMultisample
+            msaaDesc.sampleCount = core.hdrSampleCount
+            msaaDesc.usage = .renderTarget
+            msaaDesc.storageMode = .private
+            hdrMsaaTex = core.device.makeTexture(descriptor: msaaDesc)
+        } else {
+            hdrMsaaTex = nil
+        }
 
         // Quarter-area (half width/height) HDR targets for silky PS3 glare/bloom
         let bloomW = max(1, width / 2)
@@ -613,12 +635,19 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         )
 
         // ====================================================================
-        // PASS 1: Render HDR Scene (Background + Crossing Silk Waves + Particles)
+        // PASS 1: Render HDR Scene (Background + 3 Silk Wave Layers + Particles, 4x MSAA)
         // ====================================================================
         let hdrPass = MTLRenderPassDescriptor()
-        hdrPass.colorAttachments[0].texture = hdrTex
-        hdrPass.colorAttachments[0].loadAction = .clear
-        hdrPass.colorAttachments[0].storeAction = .store
+        if core.hdrSampleCount > 1, let msaaTex = hdrMsaaTex {
+            hdrPass.colorAttachments[0].texture = msaaTex
+            hdrPass.colorAttachments[0].resolveTexture = hdrTex
+            hdrPass.colorAttachments[0].loadAction = .clear
+            hdrPass.colorAttachments[0].storeAction = .multisampleResolve
+        } else {
+            hdrPass.colorAttachments[0].texture = hdrTex
+            hdrPass.colorAttachments[0].loadAction = .clear
+            hdrPass.colorAttachments[0].storeAction = .store
+        }
         hdrPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: hdrPass) {

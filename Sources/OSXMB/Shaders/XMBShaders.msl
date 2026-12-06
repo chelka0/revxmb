@@ -362,9 +362,23 @@ fragment float4 wave_fragment(
     float3 N = in.viewNrm3 * invNrmLen;
     float3 E = in.viewPos3 * invPosLen;
 
-    float absEdotN = abs(dot(E, N));
+    float signedEdotN = dot(E, N);
+    float absEdotN = abs(signedEdotN);
     float viewDist = posLenSq * invPosLen;
     float atten = (abs(dot(E, in.viewNrm3)) * invPosLen) * u.mipmapBias;
+
+    // Screen-space geometric / specular anti-aliasing (Toksvig / screen-derivative normal filter):
+    // When a 3D fold turns edge-on (`signedEdotN -> 0`), `abs(signedEdotN)` has a sharp V-cusp derivative
+    // that can look razor-hard if `signedEdotN` jumps across a pixel. Filtering by `fwidth(signedEdotN)`
+    // and `fwidth(N)` turns every silhouette fold into a silky, sub-pixel anti-aliased optical caustic!
+    float dEdotN = length(float2(dfdx(signedEdotN), dfdy(signedEdotN)));
+    float3 dNdx = dfdx(N);
+    float3 dNdy = dfdy(N);
+    float nrmRough = sqrt(max(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.0));
+    float aaWidth = clamp(dEdotN * 0.85 + nrmRough * 0.45, 0.014, 0.22);
+
+    // Smooth hyperbolic `sqrt(x^2 + sigma^2)` replaces raw `abs(x)` so fold silhouettes have zero C0 sharp corners
+    float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.55);
 
     // Anti-aliased longitudinal 408-thread silk micro-fibers (`freslutstripes.png`, `_Spacing = 407.658`):
     float rawCoord = in.tex0.x * u.spacing;
@@ -373,22 +387,28 @@ fragment float4 wave_fragment(
         ? saturate((fracStripe - u.thinness) / max(1.0 - u.thinness, 1e-4))
         : fracStripe;
     float pxFreq = length(float2(dfdx(rawCoord), dfdy(rawCoord)));
-    float mipFade = exp(-1.35 * pxFreq * pxFreq);
-    float attenFade = saturate((atten - 0.03) / 0.36);
+    float mipFade = exp(-1.65 * pxFreq * pxFreq);
+    float attenFade = saturate((atten - 0.04) / 0.40);
     float stripeLut = stripesTex.sample(linearRepeat, float2(uStripe, 0.5)).r;
-    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.80);
+    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.68);
 
-    // Sample authentic PS3 `SHADER = 1` LUT (`freslut1.png`, 512x1):
-    //   - `B` (`fl.b`): smooth monotonic grazing rim (`1.0 -> 0.0`), keeping front-facing interior areas
-    //                   dark & translucent (unlike `freslut.png`'s `G` bell at `0.50`)!
-    //   - `R` (`fl.r`): soft gossamer caustic peak (`250/255` at `x = 28/511 ≈ 0.055`, `ndote_abs ≈ 0.07`)!
-    float4 fl = fresLut1Tex.sample(linearClamp, float2(saturate(absEdotN * 0.80), 0.5));
+    // 3-tap filtered sample of authentic PS3 `SHADER = 1` LUT (`freslut1.png`, 512x1) across screen-space footprint
+    // so grazing caustic peaks never alias into 1-pixel jagged lines:
+    float lutCoord = saturate(smoothAbsEdotN * 0.80);
+    float lutSpread = clamp(aaWidth * 0.42, 0.004, 0.065);
+    float4 flC = fresLut1Tex.sample(linearClamp, float2(lutCoord, 0.5));
+    float4 flL = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord - lutSpread), 0.5));
+    float4 flR = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord + lutSpread), 0.5));
+    float4 fl = flC * 0.50 + (flL + flR) * 0.25;
+
+    // Attenuate caustic spike gracefully when surface curvature per pixel is high (`causticAA`)
+    float causticAA = 1.0 / (1.0 + aaWidth * 4.5);
 
     float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55);
     float vEdge = saturate(in.tex1.w);
-    float body = 0.018 * pow(1.0 - absEdotN, 1.25) * mix(0.84, 1.16, stripe);
-    float rim = u.fresnel * pow(fl.b, 1.42) * 0.35;
-    float caustic = u.brightness * fl.r * 0.155;
+    float body = 0.015 * pow(saturate(1.0 - smoothAbsEdotN * 0.92), 1.20) * mix(0.86, 1.14, stripe);
+    float rim = u.fresnel * pow(fl.b, 1.32) * 0.28;
+    float caustic = u.brightness * fl.r * 0.125 * causticAA;
 
     float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
 
@@ -588,13 +608,31 @@ fragment float4 composite_tonemap_fragment(
     sampler linearClamp [[sampler(0)]],
     sampler linearRepeat [[sampler(1)]]
 ) {
-    // Exact decompiled `lib/glutils/ToneApplyDisplayMRT.fpo`:
+    // Exact decompiled `lib/glutils/ToneApplyDisplayMRT.fpo` + `lib/moyou/LinesEdge.fpo` 3x3 tent AA filter:
     //   H4.xyz = _Screen0 * _Exposure
     //   H0.xyz = H4.xyz * (1.0 + H4.xyz * _WhiteSqrRcp)
     //   H2.xyz = rsqrt(H4.xyz + 1.0)
     //   H3.xyz = max(_Glare * _GlareWeight - _Threshold, 0.0)
     //   R0.xyz = H0.xyz * H2.xyz + H3.xyz
-    float3 scene = hdrScene.sample(linearClamp, in.uv).rgb;
+    float2 ts = p.texelSize * 0.75;
+    float3 sC  = hdrScene.sample(linearClamp, in.uv).rgb;
+    float3 sN  = hdrScene.sample(linearClamp, in.uv + float2( 0.0, -ts.y)).rgb;
+    float3 sS  = hdrScene.sample(linearClamp, in.uv + float2( 0.0,  ts.y)).rgb;
+    float3 sW  = hdrScene.sample(linearClamp, in.uv + float2(-ts.x,  0.0)).rgb;
+    float3 sE  = hdrScene.sample(linearClamp, in.uv + float2( ts.x,  0.0)).rgb;
+    float3 sNW = hdrScene.sample(linearClamp, in.uv + float2(-ts.x, -ts.y)).rgb;
+    float3 sNE = hdrScene.sample(linearClamp, in.uv + float2( ts.x, -ts.y)).rgb;
+    float3 sSW = hdrScene.sample(linearClamp, in.uv + float2(-ts.x,  ts.y)).rgb;
+    float3 sSE = hdrScene.sample(linearClamp, in.uv + float2( ts.x,  ts.y)).rgb;
+
+    // Exact PS3 `LinesEdge.fpo` `[0x0f0..0x2e0]` 3x3 bilinear tent kernel `[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`
+    // blended adaptively along high-contrast wave edges so particle pinpoints stay crisp while wave rims are silky-smooth!
+    float3 tent = sC * 0.25 + (sN + sS + sW + sE) * 0.125 + (sNW + sNE + sSW + sSE) * 0.0625;
+    float3 edgeDiff = abs(sC - tent);
+    float edgeContrast = max(edgeDiff.r, max(edgeDiff.g, edgeDiff.b));
+    float edgeSoftness = smoothstep(0.015, 0.22, edgeContrast) * 0.65;
+    float3 scene = mix(sC, tent, edgeSoftness);
+
     float3 h4 = max(scene * p.exposure, 0.0);
     float3 h0 = h4 * (1.0 + h4 * p.whiteSqrRcp);
     float3 mapped = h0 * rsqrt(h4 + 1.0);
