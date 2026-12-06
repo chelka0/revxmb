@@ -81,7 +81,7 @@ public final class XMBSplineSimulator {
             let c1 = u - (s1 + 0.2) * 0.83333
             let c2 = u - (s2 + 0.2) * 0.83333
             let g1 = exp2(-14.427 * c1 * c1)
-            let g2 = exp2(-72.135 * c1 * c1)
+            let g2 = exp2(-72.135 * c2 * c2)
             let wavePhase = -u * 6.2831853 + (-u * t * 0.008 + t * 0.85)
             let dy = envY * sin(wavePhase) * 0.42 + (g2 - 0.15 * g1) * 0.55 + sin(u * 1.31 + t * 0.35) * 0.18
             let dz = cos(u * 4.2 - t * 0.65 + v * 2.4) * 0.32 * (0.4 + 0.6 * w)
@@ -253,8 +253,13 @@ public final class XMBSplineSimulator {
                     let c2 = grid[rowBase + 2]
                     let c3 = grid[rowBase + 3]
 
-                    let colBlend = c0 * wv[0] + c1 * wv[1] + c2 * wv[2] + c3 * wv[3]
-                    let colDerivV = c0 * dwv[0] + c1 * dwv[1] + c2 * dwv[2] + c3 * dwv[3]
+                    let blend01: SIMD3<Float> = c0 * wv[0] + c1 * wv[1]
+                    let blend23: SIMD3<Float> = c2 * wv[2] + c3 * wv[3]
+                    let colBlend: SIMD3<Float> = blend01 + blend23
+
+                    let deriv01: SIMD3<Float> = c0 * dwv[0] + c1 * dwv[1]
+                    let deriv23: SIMD3<Float> = c2 * dwv[2] + c3 * dwv[3]
+                    let colDerivV: SIMD3<Float> = deriv01 + deriv23
 
                     pos += colBlend * wu[ku]
                     dPdu += colBlend * dwu[ku]
