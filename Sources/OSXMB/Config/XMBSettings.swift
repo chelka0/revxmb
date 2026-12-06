@@ -97,6 +97,10 @@ public final class XMBSettings: ObservableObject {
         didSet { defaults.set(particleDensity, forKey: "particleDensity") }
     }
 
+    @Published public var particleSizeMultiplier: Double {
+        didSet { defaults.set(particleSizeMultiplier, forKey: "particleSizeMultiplier") }
+    }
+
     @Published public var enableHDRGlare: Bool {
         didSet { defaults.set(enableHDRGlare, forKey: "enableHDRGlare") }
     }
@@ -167,6 +171,7 @@ public final class XMBSettings: ObservableObject {
             "customColorBlue": 0.78,
             "showParticles": true,
             "particleDensity": 1.0,
+            "particleSizeMultiplier": 1.0,
             "enableHDRGlare": true,
             "waveSpeedMultiplier": 1.0,
             "brightnessMultiplier": 1.0,
@@ -187,6 +192,7 @@ public final class XMBSettings: ObservableObject {
         self.customColorBlue = d.double(forKey: "customColorBlue")
         self.showParticles = d.bool(forKey: "showParticles")
         self.particleDensity = d.double(forKey: "particleDensity")
+        self.particleSizeMultiplier = d.double(forKey: "particleSizeMultiplier") > 0 ? d.double(forKey: "particleSizeMultiplier") : 1.0
         self.enableHDRGlare = d.bool(forKey: "enableHDRGlare")
         self.waveSpeedMultiplier = d.double(forKey: "waveSpeedMultiplier")
         self.brightnessMultiplier = d.double(forKey: "brightnessMultiplier")

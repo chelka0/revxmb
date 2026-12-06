@@ -116,13 +116,21 @@ public struct XMBSettingsView: View {
                 Text("Параметры рендерера PS3")
                     .font(.subheadline.weight(.semibold))
 
-                Toggle("Мерцающие частицы (Iridescent Bokeh)", isOn: $settings.showParticles)
+                Toggle("Мерцающие блестки (PS3 Sparkles)", isOn: $settings.showParticles)
                 if settings.showParticles {
                     HStack {
-                        Text("Плотность частиц")
+                        Text("Плотность блесток")
                             .font(.caption)
                         Slider(value: $settings.particleDensity, in: 0.15...1.5)
                         Text("\(Int(settings.particleDensity * 100))%")
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                    HStack {
+                        Text("Размер блесток")
+                            .font(.caption)
+                        Slider(value: $settings.particleSizeMultiplier, in: 0.4...2.0)
+                        Text("\(Int(settings.particleSizeMultiplier * 100))%")
                             .font(.caption.monospacedDigit())
                             .frame(width: 38, alignment: .trailing)
                     }

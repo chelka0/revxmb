@@ -178,40 +178,41 @@ fragment float4 background_fragment(
 ) {
     float2 uv = in.uv;
 
-    // Mode: Custom user color with authentic PS3 XMB diagonal sunbeam & vignette
+    // Mode: Custom user color with authentic PS3 XMB illumination from bottom-right
     if (bg.customColor.w > 0.5) {
         float3 baseHSV = rgb2hsv_ps3(bg.customColor.rgb);
-        // PS3 XMB characteristic diagonal illumination from top-right to bottom-left
-        float2 d = uv - float2(0.72, 0.18);
-        float radial = exp2(-dot(d, d * float2(1.4, 2.1)) * 1.4427);
-        float diag = saturate(1.08 - (uv.x * 0.25 + uv.y * 0.72));
-        float lum = mix(0.18, 0.92, 0.55 * diag + 0.45 * radial) * mix(0.38, 1.0, bg.nightDayBlend);
-        float sat = saturate(baseHSV.y * mix(1.08, 0.78, radial * 0.65));
+        // PS3 XMB characteristic glow originating in the bottom-right quadrant, deeper tone toward top-left
+        float2 d = uv - float2(0.80, 0.82);
+        float radial = exp2(-dot(d * float2(1.15, 1.55), d * float2(1.15, 1.55)) * 1.4427);
+        float diag = saturate(0.18 + uv.x * 0.44 + uv.y * 0.56);
+        float lum = mix(0.16, 0.94, 0.55 * diag + 0.45 * radial) * mix(0.38, 1.0, bg.nightDayBlend);
+        float sat = saturate(baseHSV.y * mix(1.10, 0.76, radial * 0.65));
         float3 col = hsv2rgb_ps3(float3(baseHSV.x, sat, max(lum, bg.nightBrightness * 0.35)));
         return float4(col * in.vgrad, 1.0);
     }
 
-    // Mode 1: Music / Welcome procedural shader (exact port of back_colours1.fpo)
+    // Mode 1: Music / Welcome procedural shader (back_colours1.fpo oriented with OpenGL bottom-left origin -> bottom-right glow)
     if (bg.colourShader == 1) {
-        float2 d15 = uv - 1.5;
-        float r1w = dot(d15, d15) * (1.0 / 6.0);
+        float2 uvGL = float2(uv.x, 1.0 - uv.y);
+        float2 d15 = uvGL - float2(1.15, -0.15);
+        float r1w = dot(d15, d15) * (1.0 / 4.5);
         float r0x = exp2(-r1w * 1.4427);
 
         float cosDay = cos(bg.dayTime * (3.14159265 / 720.0));
-        float2 d0 = float2(uv.x - 0.4, uv.y - 0.1);
+        float2 d0 = float2(uvGL.x - 0.72, uvGL.y - 0.18);
         float r0y = dot(float2(d0.x * d0.x, d0.y), float2(d0.x * d0.x, d0.y));
         float r0z = exp2(-r0y * 1.4427);
 
         float r3y = exp2((cosDay * -23.083 - 23.083) * r0z);
         float r3z_dot = dot(float2(d0.x * d0.x, d0.y), float2(0.45, 0.6));
-        float r3x = exp2((-uv.y * -0.4 - 0.4) * 1.4427);
-        float r3w = exp2((-uv.y * -0.1 - 0.1) * 1.4427);
-        float r1x = exp2((-uv.y * -0.2 - 0.2) * 1.4427);
+        float r3x = exp2((-uvGL.y * -0.4 - 0.4) * 1.4427);
+        float r3w = exp2((-uvGL.y * -0.1 - 0.1) * 1.4427);
+        float r1x = exp2((-uvGL.y * -0.2 - 0.2) * 1.4427);
 
-        float diag = clamp(((uv.y - uv.x * 0.2) - 0.4) * 2.5, -10.0, 10.0);
+        float diag = clamp(((uv.y + uv.x * 0.35) - 0.45) * 2.4, -10.0, 10.0);
         float eDiag = exp2(diag * 1.4427);
         float sig = (eDiag - 1.0) / (eDiag + 1.0);
-        float mask = sig * 0.4 + 0.4;
+        float mask = sig * 0.4 + 0.45;
 
         float3 r2;
         r2.x = dot(float3(r3x, r3y, r0x), float3(0.4, 0.6, 0.375));
@@ -223,17 +224,19 @@ fragment float4 background_fragment(
     }
 
     // Mode 0: Classic PS3 Monthly + Time-of-Day Shader (port of back_colours0.fpo)
-    float2 smoothUV = quintic_tex_uv(uv, float2(64.0, 32.0));
+    // Note: Day DDS maps have bright lower-right at (x=1, y=1), while Night DDS maps are stored OpenGL bottom-up (bright at y=0 -> flip Y!)
+    float2 smoothDayUV = quintic_tex_uv(uv, float2(64.0, 32.0));
+    float2 smoothNightUV = quintic_tex_uv(float2(uv.x, 1.0 - uv.y), float2(64.0, 32.0));
 
-    float3 dayTex1 = monthDay1.sample(linearClamp, smoothUV).rgb;
-    float3 dayTex2 = monthDay2.sample(linearClamp, smoothUV).rgb;
+    float3 dayTex1 = monthDay1.sample(linearClamp, smoothDayUV).rgb;
+    float3 dayTex2 = monthDay2.sample(linearClamp, smoothDayUV).rgb;
     float3 dayBase = mix(dayTex1, dayTex2, bg.monthBlend);
 
-    float3 nightTex1 = monthNight1.sample(linearClamp, smoothUV).rgb;
-    float3 nightTex2 = monthNight2.sample(linearClamp, smoothUV).rgb;
+    float3 nightTex1 = monthNight1.sample(linearClamp, smoothNightUV).rgb;
+    float3 nightTex2 = monthNight2.sample(linearClamp, smoothNightUV).rgb;
     float3 nightBase = mix(nightTex1, nightTex2, bg.monthBlend);
 
-    // Convert day monthly texture to HSV and apply PS3 time-of-day sun arc & vignette (back_colours0.fpo)
+    // Convert day monthly texture to HSV and apply PS3 time-of-day glow anchored toward bottom-right
     float3 hsv1 = rgb2hsv_ps3(dayTex1);
     float3 hsv2 = rgb2hsv_ps3(dayTex2);
     // Shortest-arc hue interpolation between consecutive months
@@ -244,30 +247,31 @@ fragment float4 background_fragment(
     float sat = mix(hsv1.y, hsv2.y, bg.monthBlend);
     float val = mix(hsv1.z, hsv2.z, bg.monthBlend);
 
-    // Subtle spatial-temporal organic luminance modulation from back_colours0.fpo:
-    // Sun position shifts across screen over 24h (dayTime in minutes [0..1440])
+    // Authentic PS3 XMB illumination: deep rich shadow in upper-left, warm radiant glow in lower-right!
     float dayAngle = (bg.dayTime - 720.0) * (3.14159265 / 720.0);
-    float2 sunCenter = float2(0.58 - 0.22 * sin(dayAngle), 0.22 + 0.14 * (1.0 - cos(dayAngle)));
-    float2 sunDelta = (uv - sunCenter) * float2(0.95, 1.35);
-    float sunGlow = exp2(-dot(sunDelta, sunDelta) * 1.65);
+    float2 sunCenter = float2(0.78 - 0.14 * sin(dayAngle), 0.78 - 0.12 * (1.0 - cos(dayAngle)));
+    float2 sunDelta = (uv - sunCenter) * float2(0.92, 1.25);
+    float sunGlow = exp2(-dot(sunDelta, sunDelta) * 1.55);
 
-    // Diagonal shadow falloff toward bottom-right & top-left corners (classic PS3 XMB depth)
-    float diagSweep = 1.0 - 0.42 * saturate(uv.y * 0.85 + (1.0 - uv.x) * 0.28 - 0.15);
-    float cornerVig = 1.0 - 0.30 * dot(uv - 0.5, (uv - 0.5) * float2(1.1, 1.5));
+    // Diagonal sweep brightening toward bottom-right (uv.x -> 1, uv.y -> 1) and deepening top-left (uv.x -> 0, uv.y -> 0)
+    float diagToBottomRight = saturate(uv.x * 0.46 + uv.y * 0.58);
+    float diagSweep = mix(0.54, 1.06, smoothstep(0.0, 1.0, diagToBottomRight));
+    float cornerVig = 1.0 - 0.24 * dot(uv - float2(0.60, 0.58), (uv - float2(0.60, 0.58)) * float2(1.0, 1.35));
 
-    float dayV = val * diagSweep * cornerVig * mix(0.72, 1.16, sunGlow);
-    float dayS = saturate(sat * mix(1.06, 0.76, sunGlow * 0.65));
+    float dayV = val * diagSweep * cornerVig * mix(0.76, 1.22, sunGlow);
+    float dayS = saturate(sat * mix(1.08, 0.74, sunGlow * 0.68));
     float3 dayLit = hsv2rgb_ps3(float3(hue, dayS, saturate(dayV)));
-    // Blend subtle raw monthly gradient texture detail
-    dayLit = mix(dayLit, dayBase * diagSweep * mix(0.75, 1.12, sunGlow), 0.25);
+    // Blend raw monthly gradient texture detail
+    dayLit = mix(dayLit, dayBase * diagSweep * mix(0.78, 1.18, sunGlow), 0.28);
 
-    // Night illumination: deep atmospheric glow + monthly night texture
-    float2 moonDelta = (uv - float2(0.65, 0.28)) * float2(0.9, 1.4);
-    float nightGlow = exp2(-dot(moonDelta, moonDelta) * 1.9);
-    float3 nightLit = nightBase * (0.28 + 0.72 * nightGlow) * cornerVig;
-    // Subtle dark-blue/slate night atmosphere floor
-    float3 nightFloor = hsv2rgb_ps3(float3(hue, sat * 0.55, max(bg.nightBrightness * 0.14, 0.03) * (0.5 + 0.5 * nightGlow)));
-    nightLit = max(nightLit * 0.85, nightFloor);
+    // Night illumination: luminous horizon glow in the bottom-right corner fading into deep midnight top-left
+    float2 moonDelta = (uv - float2(0.80, 0.80)) * float2(0.88, 1.28);
+    float nightGlow = exp2(-dot(moonDelta, moonDelta) * 1.75);
+    float nightDiag = mix(0.42, 1.12, diagToBottomRight);
+    float3 nightLit = nightBase * nightDiag * (0.36 + 0.74 * nightGlow) * cornerVig;
+    // Subtle dark atmospheric floor
+    float3 nightFloor = hsv2rgb_ps3(float3(hue, sat * 0.58, max(bg.nightBrightness * 0.15, 0.025) * (0.35 + 0.65 * nightGlow)));
+    nightLit = max(nightLit * 0.90, nightFloor);
 
     // Blend Night <-> Day (smooth transitions at Yoake dawn and Higure dusk)
     float3 finalBg = mix(nightLit, dayLit, saturate(bg.nightDayBlend));
@@ -282,11 +286,11 @@ fragment float4 background_fragment(
 
 struct WaveVarying {
     float4 position [[position]];
-    float2 uv;          // x = longitudinal u, y = R0.w (mipmap/distance falloff)
-    float4 params;      // x = Fresnel*w, y = Brightness*w, z = w, w = transverse v
-    float3 eyeVec;
+    float2 uv;          // x = longitudinal u, y = signedNdotV [-1..1]
+    float4 params;      // x = Fresnel*w, y = Brightness*w, z = facing (1 - |N.V|), w = transverse v
+    float3 worldPos;
     float3 worldNrm;
-    float screenX;      // [0..1] horizontal screen coord for hgradcol tinting
+    float2 screenUV;    // [0..1] screen coords for directional bottom-right light interaction
 };
 
 vertex WaveVarying wave_vertex(
@@ -301,7 +305,9 @@ vertex WaveVarying wave_vertex(
 
     float4 worldPos4 = u.modelMatrix * float4(localPos, 1.0);
     float3 worldPos = worldPos4.xyz;
-    float3 worldNrm = normalize((u.modelMatrix * float4(localNrm, 0.0)).xyz);
+    float3 scaledWorldNrm = (u.modelMatrix * float4(localNrm, 0.0)).xyz;
+    float nrmScale = length(scaledWorldNrm);
+    float3 worldNrm = (nrmScale > 1e-6) ? (scaledWorldNrm / nrmScale) : float3(0.0, 1.0, 0.0);
 
     // Exact math from disassembled RSX `lines1.vpo` & `lines2.vpo`:
     // View vector from camera (_Eye) to vertex
@@ -309,35 +315,34 @@ vertex WaveVarying wave_vertex(
     float invDist = rsqrt(max(dot(toVert, toVert), 1e-6));
     float3 V = toVert * invDist;
 
-    // Unnormalized normal length encodes local ribbon compression/Pinch!
-    float rawNrmDot = abs(dot(V, (u.modelMatrix * float4(localNrm, 0.0)).xyz));
-    float ndotv = abs(dot(V, worldNrm));
+    float signedNdotV = dot(-V, worldNrm);
+    float ndotv = abs(signedNdotV);
 
     WaveVarying out;
     float4 clipPos = u.viewProjMatrix * worldPos4;
     out.position = clipPos;
-    out.screenX = saturate((clipPos.x / max(clipPos.w, 1e-4)) * 0.5 + 0.5);
+    float2 ndc = clipPos.xy / max(clipPos.w, 1e-4);
+    out.screenUV = saturate(float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5));
 
     if (u.lineShader == 2) {
         // lines2.vpo: analytic power falloff
         float dist = 1.0 / invDist;
-        float w = invDist * dist * u.mipmapBias;
+        float w = invDist * dist * u.mipmapBias * nrmScale;
         float fPow = pow(max(ndotv, 1e-4), max(u.falloff, 0.05));
         float rim = (1.0 - ndotv);
-        out.uv = float2(crd.x, w);
-        out.params = float4(fPow * u.fresnel * rim * crd.y * w, ndotv * u.brightness * crd.y * w, w, crd.y);
+        out.uv = float2(crd.x, signedNdotV);
+        out.params = float4(fPow * u.fresnel * rim * crd.y * w, ndotv * u.brightness * crd.y * w, rim, crd.y);
     } else {
         // lines1.vpo (default in ALL PS3 LINE1.mnu presets: SHADER:int:1)
-        // R0.w = invDist * |dot(V, oldnrm)| * _MipmapBias
-        float w = clamp(invDist * rawNrmDot * u.mipmapBias * 4.2, 0.0, 1.5);
-        // Facing ratio for Fresnel LUT lookup [0..1]: edge-on (ndotv->0) = bright silky rim!
+        // nrmScale encodes inverse-Jacobian ribbon fold compression; keep smooth w even right at grazing silhouettes!
+        float w = clamp(invDist * u.mipmapBias * (0.65 + 0.75 * nrmScale) * 2.55, 0.0, 2.2);
         float facing = 1.0 - ndotv;
-        out.uv = float2(crd.x, facing);
+        out.uv = float2(crd.x, signedNdotV);
         out.params = float4(u.fresnel * w, u.brightness * w, facing, crd.y);
     }
 
-    out.eyeVec = V;
-    out.worldNrm = worldNrm;
+    out.worldPos = worldPos;
+    out.worldNrm = worldNrm * nrmScale; // carry fold compression in length(worldNrm)
     return out;
 }
 
@@ -347,45 +352,71 @@ fragment float4 wave_fragment(
     texture2d<float> stripesTex [[texture(0)]],
     texture2d<float> fresLutTex [[texture(1)]],
     texture2d<float> fresLut1Tex [[texture(2)]],
+    texture2d<float> fresLut0Tex [[texture(3)]],
     sampler linearRepeat [[sampler(0)]],
     sampler linearClamp [[sampler(1)]]
 ) {
-    // Transverse coordinate across ribbon width [0..1] -> smooth edge fade so ribbon borders never alias
-    float v = in.params.w;
-    float edgeFade = sin(saturate(v) * 3.14159265);
-    edgeFade = pow(edgeFade, 0.65);
+    // Per-pixel normal & view vector for razor-smooth liquid/velvet silhouette highlights (zero polygon faceting!)
+    float foldPinch = clamp(length(in.worldNrm), 0.55, 1.90);
+    float3 N = normalize(in.worldNrm);
+    float3 V = normalize(u.eyeWorld.xyz - in.worldPos);
+    float signedNdotV = dot(N, V);
+    float ndotv = saturate(abs(signedNdotV));
+    float facing = 1.0 - ndotv;
 
-    // Longitudinal fine silk ridges from lines1.fpo:
-    // H0.x = fract(u * _Spacing); stripeCoord = saturate(H0.x - thinOffset) / (1 - thinOffset)
-    float stripePhase = fract(in.uv.x * (u.spacing * 0.12) + v * 3.0);
-    float thinFactor = clamp(u.thinness * 0.35, 0.0, 0.85);
-    float stripeCoord = saturate((stripePhase - thinFactor) / max(1.0 - thinFactor, 0.1));
-    float stripeSample = stripesTex.sample(linearRepeat, float2(stripeCoord, 0.5)).r;
-    // Combine subtle silk micro-fibers with smooth base sheen
-    float silkPattern = mix(0.78, 1.18, stripeSample);
+    // Transverse coordinate across ribbon width [0..1] -> soft gossamer veil edges with subtle dual-hem sheen
+    float v = saturate(in.params.w);
+    float sinV = sin(v * 3.14159265);
+    float edgeFade = pow(max(sinV, 0.0), 0.78);
+    // Delicate velvet piping near upper/lower ribbon margins
+    float hemSheen = exp2(-pow((v - 0.16) * 8.5, 2.0)) + exp2(-pow((v - 0.84) * 8.5, 2.0));
 
-    // Authentic Fresnel lookup from PS3 `freslut.tga` / `freslut1.tga`
-    float facing = saturate(in.params.z);
-    // Edge-on grazing angles produce the signature luminous white-silky caustic fold of the PS3 XMB!
-    float3 lut0 = fresLutTex.sample(linearClamp, float2(facing * 0.5, 0.5)).rgb;
-    float3 lut1 = fresLut1Tex.sample(linearClamp, float2(1.0 - facing, 0.5)).rgb;
+    // Authentic flowing watery/silk micro-caustic threads from `lines1.fpo` + `freslutstripes.tga`:
+    // Two slowly counter-drifting harmonic scales eliminate static moire and create organic liquid shimmer!
+    float uCoord = in.uv.x;
+    float flow1 = fract(uCoord * (u.spacing * 0.055) - u.time * 0.035 + v * 2.15 + signedNdotV * 0.35);
+    float flow2 = fract(uCoord * (u.spacing * 0.023) + u.time * 0.021 - v * 1.45 - signedNdotV * 0.22);
+    float thinFactor = clamp(u.thinness * 0.28, 0.0, 0.75);
+    float sCoord1 = saturate((flow1 - thinFactor) / max(1.0 - thinFactor, 0.15));
+    float sCoord2 = saturate((flow2 - thinFactor * 0.6) / max(1.0 - thinFactor * 0.6, 0.15));
 
-    float rimCaustic = pow(facing, 2.65);
-    float coreSheen = (1.0 - facing) * 0.22;
+    float stripe1 = stripesTex.sample(linearRepeat, float2(sCoord1, 0.5)).r;
+    float stripe2 = stripesTex.sample(linearRepeat, float2(sCoord2, 0.5)).r;
+    // Watery capillary interference: soft undulating micro-fibers rather than harsh barcode stripes
+    float wateryRipples = 0.5 + 0.5 * sin((uCoord * 38.0 - u.time * 1.15) + sin(v * 9.5 + u.time * 0.65) * 1.8);
+    float velvetMicrofiber = mix(0.76, 1.24, stripe1 * 0.52 + stripe2 * 0.33 + wateryRipples * 0.15);
 
-    // Combine lines1.fpo equation: MAD H0.w <- fresnelTerm * stripeSample + baseTerm
-    float fresnelIntensity = (rimCaustic * 1.35 + lut0.g * 0.35 + lut1.r * 0.25) * in.params.x;
-    float baseIntensity = coreSheen * in.params.y;
-    float intensity = (fresnelIntensity * silkPattern + baseIntensity) * edgeFade;
+    // Exact 2-stage Fresnel + Caustic LUT cascade from disassembled `lines1.fpo`:
+    // Stage 1: sample `freslut0` (smooth Fresnel ramp) & `freslut` (signed N.V caustic peak at u = 0.5 -> grazing fold!)
+    float signedLutU = clamp(signedNdotV * 0.48 + 0.5, 0.01, 0.99);
+    float causticLutPeak = fresLutTex.sample(linearClamp, float2(signedLutU, 0.5)).g; // Sharp peak = 1.0 right at N.V = 0!
+    float fresnelRamp = fresLut0Tex.sample(linearClamp, float2(facing, 0.5)).r;       // Smooth velvet sheen [0.08 .. 0.98]
+    float3 lutDispersion = fresLut1Tex.sample(linearClamp, float2(1.0 - facing, 0.5)).rgb;
 
-    // Subtle longitudinal fade at the far left/right ends of the spline so ends dissolve smoothly
-    float endFade = smoothstep(0.0, 0.07, in.uv.x) * smoothstep(1.0, 0.92, in.uv.x);
-    intensity *= endFade;
+    // Velvet sheen (broad soft wrap around curved folds) + Watery caustic crest (bright liquid light line on folds)
+    float velvetBody = pow(facing, 1.55) * 0.46 + fresnelRamp * 0.34;
+    float liquidCaustic = pow(facing, 4.4) * 1.18 + causticLutPeak * 0.52;
+    // Subtle translucent interior film so the wave reads as continuous liquid velvet, not empty wire edges
+    float translucentFilm = (0.045 + 0.040 * wateryRipples + 0.035 * hemSheen) * (0.55 + 0.45 * ndotv);
 
-    // Horizontal tint from LinesController.vpo/.fpo (hgradcol = mix(color3, color4, screenX))
-    float3 waveTint = mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenX);
-    // Subtle iridescent warm/cool dispersion on sharpest folds
-    float3 foldTint = mix(waveTint, float3(1.0, 0.99, 1.02), saturate(rimCaustic * 0.7));
+    // Watery specular reflection from the PS3 light source in the bottom-right direction
+    float3 L = normalize(float3(0.55, -0.48, 0.68));
+    float3 H = normalize(L + V);
+    float waterSpec = pow(saturate(abs(dot(N, H))), 26.0) * 0.28 * foldPinch;
+
+    float fresnelEnergy = (velvetBody * velvetMicrofiber + liquidCaustic * mix(0.88, 1.16, stripe1)) * in.params.x * (0.68 + 0.32 * foldPinch);
+    float coreEnergy = (translucentFilm + waterSpec) * in.params.y;
+    float intensity = (fresnelEnergy + coreEnergy) * edgeFade;
+
+    // Smoothly dissolve far left/right ends & gently brighten waves as they sweep into the lit bottom-right region
+    float endFade = smoothstep(0.0, 0.08, uCoord) * smoothstep(1.0, 0.91, uCoord);
+    float brLightBoost = mix(0.84, 1.16, saturate(in.screenUV.x * 0.55 + in.screenUV.y * 0.45));
+    intensity *= endFade * brLightBoost;
+
+    // Horizontal tint + subtle watery pearlescent dispersion on razor-thin caustic crests
+    float3 waveTint = mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenUV.x);
+    float3 pearlescent = float3(0.97, 1.00, 1.05) + float3(lutDispersion.r * 0.05, 0.0, lutDispersion.b * 0.08);
+    float3 foldTint = mix(waveTint * float3(0.96, 0.99, 1.03), pearlescent, saturate(liquidCaustic * 0.55));
 
     float3 hdrWaveColor = foldTint * intensity;
     return float4(max(hdrWaveColor, 0.0), saturate(intensity));
@@ -434,31 +465,33 @@ vertex ParticleVarying particle_vertex(
     float3 toCam = center - u.camPos.xyz;
     float dist = length(toCam);
 
-    // Near & Far defocus curves from particles_quads.vpo (lines 47..65)
-    float nearDelta = saturate((u.focusNear.x - dist) / max(u.focusNear.y * 3.5, 0.5));
-    float farDelta = saturate((dist - u.focusFar.x) / max(u.focusFar.y * 2.5, 0.5));
-    float nearBlur = pow(nearDelta, max(u.focusNear.z * 0.5, 0.5));
-    float farBlur = pow(farDelta, max(u.focusFar.z * 0.5, 0.5));
+    // Near & Far defocus curves from particles_quads.vpo (gentle PS3 micro-glint scale!)
+    float nearDelta = saturate((u.focusNear.x - dist) / max(u.focusNear.y * 4.5, 0.8));
+    float farDelta = saturate((dist - u.focusFar.x) / max(u.focusFar.y * 3.5, 0.8));
+    float nearBlur = pow(nearDelta, max(u.focusNear.z, 1.4));
+    float farBlur = pow(farDelta, max(u.focusFar.z, 1.4));
     float coc = saturate(nearBlur + farBlur);
 
-    // Particle world radius grows into soft bokeh circles when out of focus (sizeMiddle -> sizeNear / sizeFar)
-    float radius = u.sizeParams.y;
-    radius = mix(radius, u.sizeParams.x * 1.4, nearBlur);
-    radius = mix(radius, u.sizeParams.z * 0.32, farBlur);
+    // Authentic PS3 XMB delicate dust mote sizing (`PARTICLES.mnu` + `PARTICLES_SPE.mnu` `size middle = 0.0218`):
+    // Crisp pinpoint glints (~2-4 px) when in focus, delicate micro-bokeh (~6-10 px max) when slightly out of focus!
+    float baseRadius = u.sizeParams.y * 0.42;
+    float radius = baseRadius;
+    radius = mix(radius, u.sizeParams.x * 0.46, nearBlur);
+    radius = mix(radius, u.sizeParams.z * 0.055, farBlur);
     radius *= sizeScale;
 
     // Spinning 3D disc normal (creates realistic glinting/twinkling as particle tumbles in 3D!)
     float3 discNormal = normalize(quat_rotate(q, float3(0.0, 0.0, 1.0)));
     float3 viewNrm = normalize((u.viewMatrix * float4(discNormal, 0.0)).xyz);
 
-    // Camera-facing billboard axes so bokeh discs stay circular on screen
+    // Camera-facing billboard axes so glints stay clean and symmetric
     float3 camRight = float3(u.viewMatrix[0][0], u.viewMatrix[1][0], u.viewMatrix[2][0]);
     float3 camUp    = float3(u.viewMatrix[0][1], u.viewMatrix[1][1], u.viewMatrix[2][1]);
     float3 worldVert = center + (camRight * corner.x + camUp * corner.y) * radius;
 
-    // Brightness conservation: larger out-of-focus bokeh discs become softer/dimmer
-    float darkness = 1.0 / (1.0 + nearBlur * (u.focusNear.w * 0.45) + farBlur * (u.focusFar.w * 0.35));
-    float glint = 0.35 + 0.65 * pow(abs(dot(discNormal, normalize(-toCam))), 0.6);
+    // Energy conservation: defocused motes dim smoothly so only focused motes flash brightly
+    float darkness = 1.0 / (1.0 + nearBlur * (u.focusNear.w * 0.65) + farBlur * (u.focusFar.w * 0.55));
+    float glint = 0.22 + 0.78 * pow(abs(dot(discNormal, normalize(-toCam))), 1.15);
     float finalAlpha = lifeAlpha * u.sizeParams.w * darkness * glint;
 
     ParticleVarying out;
@@ -475,42 +508,46 @@ fragment float4 particle_fragment(
     ParticleVarying in [[stage_in]],
     constant ParticleUniforms &u [[buffer(0)]],
     texture2d<float> iridescentTex [[texture(0)]],
+    texture2d<float> pointTex [[texture(1)]],
     sampler linearClamp [[sampler(0)]]
 ) {
-    // Circular soft bokeh disc mask from particles_quads.fpo (lines 0x360..0x4d0)
     float2 centered = in.quadUV - 0.5;
-    float r = length(centered) * 2.0; // [0..1] at disc edge
+    float r = length(centered) * 2.0; // [0..1] at quad edge
     if (r > 1.0) {
         discard_fragment();
     }
 
     float coc = in.dofParams.x;
-    // Sharp crispsparkle when in focus, soft airy ring/disc when defocused
-    float innerEdge = mix(0.55, 0.15, coc);
-    float radialMask = 1.0 - smoothstep(innerEdge, 1.0, r);
-    // Subtle bokeh rim boost when defocused
-    float bokehRing = coc * smoothstep(0.45, 0.82, r) * (1.0 - smoothstep(0.82, 1.0, r)) * 0.45;
-    float shape = radialMask * radialMask + bokehRing;
+    // Sample authentic PS3 `point.tga` (64x64 crisp star-point falloff) for focused motes,
+    // and transition to a delicate micro-bokeh disc only when defocused (`coc > 0`)
+    float pointProfile = pointTex.sample(linearClamp, in.quadUV).r;
+    float crispPinpoint = pow(max(pointProfile, 0.0), 1.65);
+
+    float softDisc = 1.0 - smoothstep(0.35, 1.0, r);
+    float microRing = smoothstep(0.48, 0.78, r) * (1.0 - smoothstep(0.78, 1.0, r)) * 0.28;
+    float defocusProfile = (softDisc * softDisc * 0.55 + microRing);
+
+    float shape = mix(crispPinpoint, defocusProfile, coc);
 
     // Sample PS3 `proc_iridescent.tga` using view-space normal (particles_quads.fpo 0x0b0..0x0d0)
     float2 iridUV = in.viewNormal.xy * 0.5 + 0.5;
     float3 iridSample = iridescentTex.sample(linearClamp, iridUV).rgb;
     iridSample = pow(max(iridSample, 0.01), float3(u.extraParams.x));
 
-    // Spot light Lambert + Blinn-Phong specular glint (particles_quads.fpo 0x1c0..0x650)
-    float3 L = normalize(u.spotPos.xyz - in.worldPos);
+    // Spot light Lambert + sharp Blinn-Phong diamond glint (particles_quads.fpo)
+    float3 L = normalize(float3(4.16, -2.63, -7.6) - in.worldPos); // matches bottom-right light direction!
     float3 V = normalize(u.camPos.xyz - in.worldPos);
     float3 H = normalize(L + V);
     float ndotl = abs(dot(in.worldNormal, L));
     float ndoth = abs(dot(in.worldNormal, H));
 
-    float spec = pow(ndoth, max(u.shadeParams.x, 4.0)) * (u.shadeParams.y * 0.045);
-    float diff = ndotl * (u.shadeParams.z * 0.12);
+    float spec = pow(ndoth, max(u.shadeParams.x * 1.15, 16.0)) * (u.shadeParams.y * 0.055);
+    float diff = ndotl * (u.shadeParams.z * 0.10);
 
-    // Combine pure white-silver sparkle with subtle PS3 rainbow iridescence
-    float3 rainbowTint = mix(float3(1.0), iridSample * 1.45, 0.42);
-    float lum = (0.55 + diff + spec) * in.dofParams.z;
-    float3 color = rainbowTint * lum * shape * in.dofParams.y * (1.3 + u.extraParams.z * 2.0);
+    // Fine silver-white PS3 dust sparkle with subtle rainbow glint
+    float3 rainbowTint = mix(float3(1.0), iridSample * 1.35, 0.36);
+    float lum = (0.48 + diff + spec) * in.dofParams.z;
+    float3 color = rainbowTint * lum * shape * in.dofParams.y * (1.15 + u.extraParams.z * 1.65);
 
     return float4(max(color, 0.0), saturate(shape * in.dofParams.y));
 }

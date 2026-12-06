@@ -87,10 +87,12 @@ public final class XMBSharedGPUCore {
     fileprivate let monthDayTextures: [MTLTexture]    // 01..12
     fileprivate let monthNightTextures: [MTLTexture]  // 01..12
     fileprivate let fresLutTex: MTLTexture
+    fileprivate let fresLut0Tex: MTLTexture
     fileprivate let fresLut1Tex: MTLTexture
     fileprivate let stripesTex: MTLTexture
     fileprivate let noiseTex: MTLTexture
     fileprivate let iridescentTex: MTLTexture
+    fileprivate let pointTex: MTLTexture
 
     // Presets
     public let presetBundle: XMBPresetBundle
@@ -233,14 +235,16 @@ public final class XMBSharedGPUCore {
         self.monthDayTextures = dayTexs
         self.monthNightTextures = nightTexs
         self.fresLutTex = loadTex("textures/lut/freslut.png")
+        self.fresLut0Tex = loadTex("textures/lut/freslut0.png")
         self.fresLut1Tex = loadTex("textures/lut/freslut1.png")
         self.stripesTex = loadTex("textures/lut/freslutstripes.png")
         self.noiseTex = loadTex("textures/lut/noise.png")
         self.iridescentTex = loadTex("textures/particles/proc_iridescent.png")
+        self.pointTex = loadTex("textures/particles/point.png")
 
         // Initialize Spline & Particle simulators + triple-buffered dynamic Metal buffers
-        self.splineSim = XMBSplineSimulator(numU: 220, numV: 44)
-        self.particleSim = XMBParticleSystem(maxParticles: 720)
+        self.splineSim = XMBSplineSimulator(numU: 260, numV: 52)
+        self.particleSim = XMBParticleSystem(maxParticles: 900)
 
         let idxBytes = splineSim.indices.count * MemoryLayout<UInt32>.stride
         self.indexBuffer = dev.makeBuffer(bytes: splineSim.indices, length: idxBytes, options: .storageModeShared)!
@@ -632,7 +636,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-            // 1B. B-Spline FFD Silk Waves (Additive HDR energy accumulation)
+            // 1B. B-Spline FFD Velvet/Watery Silk Waves (Additive HDR energy accumulation)
             enc.setRenderPipelineState(core.wavePipeline)
             enc.setCullMode(.none) // Ribbon folds are double-sided translucent caustic sheets!
             enc.setVertexBuffer(core.vertexBuffers[slot], offset: 0, index: 0)
@@ -641,6 +645,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentTexture(core.stripesTex, index: 0)
             enc.setFragmentTexture(core.fresLutTex, index: 1)
             enc.setFragmentTexture(core.fresLut1Tex, index: 2)
+            enc.setFragmentTexture(core.fresLut0Tex, index: 3)
             enc.setFragmentSamplerState(core.linearRepeatSampler, index: 0)
             enc.setFragmentSamplerState(core.linearClampSampler, index: 1)
             enc.drawIndexedPrimitives(
@@ -651,17 +656,18 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 indexBufferOffset: 0
             )
 
-            // 1C. Iridescent Bokeh Particles
+            // 1C. Fine Iridescent Sparkle Particles
             if settings.showParticles && params.particleGlobalAlpha > 0.01 {
+                let pSizeMul = Float(settings.particleSizeMultiplier)
                 var ptUniforms = MetalParticleUniforms(
                     viewMatrix: viewMatrix,
                     viewProjMatrix: viewProj,
                     spotPos: SIMD4<Float>(params.spotPos, 1.0),
                     camPos: SIMD4<Float>(0, 0, 0, 1),
                     sizeParams: SIMD4<Float>(
-                        params.sizeNear,
-                        params.sizeMiddle,
-                        params.sizeFar,
+                        params.sizeNear * pSizeMul,
+                        params.sizeMiddle * pSizeMul,
+                        params.sizeFar * pSizeMul,
                         params.particleGlobalAlpha * brightnessMul
                     ),
                     focusNear: SIMD4<Float>(
@@ -695,6 +701,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setVertexBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 1)
                 enc.setFragmentBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 0)
                 enc.setFragmentTexture(core.iridescentTex, index: 0)
+                enc.setFragmentTexture(core.pointTex, index: 1)
                 enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
                 enc.drawPrimitives(
                     type: .triangleStrip,

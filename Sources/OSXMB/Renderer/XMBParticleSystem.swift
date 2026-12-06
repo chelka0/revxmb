@@ -28,7 +28,7 @@ public final class XMBParticleSystem {
     public private(set) var gpuInstances: [PackedParticleInstance] = []
     private var rngState: UInt64 = 0x5350_5552_535F_584D // "SPURS_XM"
 
-    public init(maxParticles: Int = 720) {
+    public init(maxParticles: Int = 900) {
         self.maxParticles = maxParticles
         self.states.reserveCapacity(maxParticles)
         self.gpuInstances = Array(
@@ -72,28 +72,28 @@ public final class XMBParticleSystem {
         if let verts = splineVertices, !verts.isEmpty {
             let idx = Int(nextFloat01() * Float(verts.count - 1))
             let v = verts[idx]
-            // Transform from local wave coords to camera/world space around z ~ -6.4
+            // Transform from local wave coords to camera/world space tightly hugging the wave ribbon (~z = -6.4)
             spawnPos = SIMD3<Float>(
-                v.px * 0.78 + nextSignedFloat() * 0.35,
-                v.py * 0.85 + params.pos.y * 0.35 + nextSignedFloat() * 0.25,
-                v.pz + params.pos.z + nextSignedFloat() * 1.35
+                v.px * 0.80 + nextSignedFloat() * 0.28,
+                v.py * 0.85 + params.pos.y * 0.38 + nextSignedFloat() * 0.18,
+                v.pz + params.pos.z + nextSignedFloat() * 0.85
             )
         } else {
             spawnPos = SIMD3<Float>(
                 nextSignedFloat() * 7.5,
-                nextSignedFloat() * 1.4 - 0.35,
-                params.pos.z + nextSignedFloat() * 3.2
+                nextSignedFloat() * 1.1 - 0.35,
+                params.pos.z + nextSignedFloat() * 1.6
             )
         }
 
         // Cone emission velocity from PARTICLES.mnu (`emit vel min`, `emit vel mul`, `emit cone angle`)
-        let speed = (params.emitVelMin + nextFloat01() * params.emitVelVar) * max(params.emitVelMul, 0.18) * 1.8
+        let speed = (params.emitVelMin + nextFloat01() * params.emitVelVar) * max(params.emitVelMul, 0.16) * 1.35
         let theta = nextFloat01() * Float.pi * 2.0
         let coneRad = (params.emitConeAngle * Float.pi / 180.0) * nextFloat01()
         let dir = SIMD3<Float>(
-            cos(theta) * sin(coneRad) + 0.32,
-            sin(theta) * sin(coneRad) * 0.75 + 0.14,
-            (nextFloat01() - 0.45) * 0.65
+            cos(theta) * sin(coneRad) + 0.30,
+            sin(theta) * sin(coneRad) * 0.70 + 0.10,
+            (nextFloat01() - 0.48) * 0.42
         )
         let vel = simd_normalize(dir) * speed
 
@@ -103,13 +103,15 @@ public final class XMBParticleSystem {
             nextSignedFloat()
         ))
         let quat = simd_quatf(angle: nextFloat01() * Float.pi * 2.0, axis: axis)
-        let angVel = axis * ((0.6 + nextFloat01() * 1.4) * params.spinTimeScale)
+        let angVel = axis * ((0.7 + nextFloat01() * 1.6) * params.spinTimeScale)
 
-        let baseAging = max(params.agingSpeed, 0.0012) * 52.0
+        let baseAging = max(params.agingSpeed, 0.0012) * 54.0
         let variance = 1.0 + nextSignedFloat() * params.agingVariance
-        let ageRate = max(0.035, baseAging * variance)
+        let ageRate = max(0.038, baseAging * variance)
 
-        let sizeScale = 0.55 + pow(nextFloat01(), 1.7) * 1.35
+        // Authentic PS3 micro-dust scale: mostly crisp tiny glints (0.35..0.65), rare soft micro-bokeh (~0.95)
+        let r = nextFloat01()
+        let sizeScale = 0.32 + pow(r, 3.2) * 0.68
 
         return ParticleState(
             pos: spawnPos,

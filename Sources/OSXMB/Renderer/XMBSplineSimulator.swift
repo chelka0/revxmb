@@ -2,10 +2,10 @@ import Foundation
 import simd
 
 /// Authentic port of PS3 `spurs/moyou/spline/spline.elf` + `lib/moyou/ffd_shader0..3.fpo`.
-/// Evaluates the two animated silk ribbon waves using uniform cubic B-spline basis weights
+/// Evaluates the layered flowing velvet/watery silk ribbons using uniform cubic B-spline basis weights
 /// and the exact disassembled RSX Free-Form Deformation (FFD) wave equations.
 public final class XMBSplineSimulator {
-    /// Must match `WaveVertex` in `XMBShaders.metal` (32 bytes/vertex: 3+3+2 floats)
+    /// Must match `WaveVertex` in `XMBShaders.msl` (32 bytes/vertex: 3+3+2 floats)
     public struct PackedWaveVertex {
         public var px: Float
         public var py: Float
@@ -19,21 +19,23 @@ public final class XMBSplineSimulator {
 
     public let numU: Int
     public let numV: Int
-    public let ribbonCount: Int = 2
+    public let ribbonCount: Int = 3
 
-    private let ctrlCols: Int = 28
-    private let ctrlRows: Int = 10
+    private let ctrlCols: Int = 32
+    private let ctrlRows: Int = 12
     private var controlGridA: [SIMD3<Float>]
     private var controlGridB: [SIMD3<Float>]
+    private var controlGridC: [SIMD3<Float>]
 
     public private(set) var vertices: [PackedWaveVertex]
     public private(set) var indices: [UInt32]
 
-    public init(numU: Int = 220, numV: Int = 44) {
+    public init(numU: Int = 260, numV: Int = 52) {
         self.numU = numU
         self.numV = numV
         self.controlGridA = Array(repeating: .zero, count: ctrlCols * ctrlRows)
         self.controlGridB = Array(repeating: .zero, count: ctrlCols * ctrlRows)
+        self.controlGridC = Array(repeating: .zero, count: ctrlCols * ctrlRows)
         self.vertices = Array(
             repeating: PackedWaveVertex(px: 0, py: 0, pz: 0, nx: 0, ny: 1, nz: 0, u: 0, v: 0),
             count: ribbonCount * numU * numV
@@ -113,23 +115,26 @@ public final class XMBSplineSimulator {
 
         default:
             // ffd_shader1.fpo (Default PS3 XMB `FFD SHADER:int:1`):
-            // Iconic crossing silk ribbons with graceful folding crests!
-            let slowSway = sin(t * 0.25) * 0.22
-            let driftCenter = (sin(t * 0.18) + 0.2) * 0.42 + 0.38
+            // Flowing liquid-velvet ribbons with deep S-curve torsions and rolling watery crests!
+            let slowSway = sin(t * 0.23) * 0.24
+            let driftCenter = (sin(t * 0.17) + 0.2) * 0.42 + 0.38
             let du = u - driftCenter
-            let crest = exp2(-18.5 * du * du) * 0.28
+            let crest = exp2(-15.5 * du * du) * 0.32
 
             let expU = exp2((u - 0.5) * 1.4427)
             let tanhU = (expU - 1.0) / (expU + 1.0)
-            let amp = (tanhU * 0.24 + 0.32) * (0.88 + 0.12 * sin(t * 0.9))
+            let amp = (tanhU * 0.24 + 0.34) * (0.88 + 0.12 * sin(t * 0.85))
 
-            // Primary travelling wave + transverse twist (creates the 3D folding caustic!)
-            let mainPhase = u * 7.85 - t * 0.92 - 1.25 + (v - 0.5) * (2.35 + 0.55 * sin(t * 0.31 + u * 2.0))
-            let secondaryPhase = -w * 6.2831853 + u * 4.1 + t * 0.58 - (v - 0.5) * 1.85
+            // Primary wave + rich transverse torsion & capillary watery undulation
+            let twistFactor = 2.85 + 0.92 * sin(t * 0.33 + u * 2.4)
+            let mainPhase = u * 7.65 - t * 0.88 - 1.20 + (v - 0.5) * twistFactor
+            let secondaryPhase = -w * 6.2831853 + u * 4.35 + t * 0.56 - (v - 0.5) * 2.45
+            let velvetRipple = sin(u * 10.8 - t * 1.22 + (v - 0.5) * 4.6) * 0.14 * (0.35 + 0.65 * u)
 
-            let dy = slowSway + crest + amp * sin(mainPhase) * 1.28 + 0.24 * sin(secondaryPhase)
-            let dz = cos(u * 5.2 - t * 0.64 + (v - 0.5) * 2.1) * 0.44 + sin(u * 2.7 + t * 0.37) * 0.22
-            let dx = sin(mainPhase * 0.5 + param1) * 0.08
+            let dy = slowSway + crest + amp * sin(mainPhase) * 1.24 + 0.26 * sin(secondaryPhase) + velvetRipple
+            let dz = cos(u * 5.1 - t * 0.62 + (v - 0.5) * 2.75) * 0.62
+                   + sin(u * 2.9 + t * 0.39 - (v - 0.5) * 1.9) * 0.28
+            let dx = sin(mainPhase * 0.5 + param1) * 0.11 + cos(secondaryPhase * 0.7) * 0.05
             return SIMD3<Float>(dx, dy, dz)
         }
     }
@@ -157,66 +162,85 @@ public final class XMBSplineSimulator {
         return SIMD4<Float>(dw0, dw1, dw2, dw3)
     }
 
-    // MARK: - Step & Tessellate Both Silk Ribbons
+    // MARK: - Step & Tessellate Layered Velvet/Watery Silk Ribbons
 
     public func update(time: Float, params: XMBResolvedParams, ffdModeOverride: Int?) {
         let mode = ffdModeOverride ?? params.ffdShader
-        // Scale time by LINE1.mnu TIMESTEP (default 2.0 -> calm ~0.55 rad/s PS3 speed)
-        let simTime = time * (params.timestep * 0.28)
+        // Scale time by LINE1.mnu TIMESTEP (calm fluid PS3 XMB motion)
+        let simTime = time * (params.timestep * 0.24)
 
-        let spanX: Float = 18.5
-        let ribbonDepthSpan: Float = 2.65 * params.ffdScale2.z / 2.88782
-        let ampScaleY: Float = 1.08 * params.ffdScale2.y / 1.27579
+        let spanX: Float = 19.2
+        let ribbonDepthSpan: Float = 3.15 * params.ffdScale2.z / 2.88782
+        let ampScaleY: Float = 1.06 * params.ffdScale2.y / 1.27579
 
-        // Populate 3D control lattices for primary & secondary interwoven PS3 ribbons
+        // Populate 3D control lattices for the three interwoven translucent PS3 ribbons
         for iu in 0..<ctrlCols {
             let u = Float(iu) / Float(ctrlCols - 1)
             let baseX = (u - 0.5) * spanX
 
-            // Slight natural arch from left-bottom to right-middle matching LINE1.mnu ANG ROT (18.12 deg)
-            let slopeY = (u - 0.5) * 1.15 + params.ffdOffset.y * 0.65
+            // Natural diagonal flow from left-bottom toward right-middle matching PS3 XMB
+            let slopeY = (u - 0.5) * 1.08 + params.ffdOffset.y * 0.62
 
             for iv in 0..<ctrlRows {
                 let v = Float(iv) / Float(ctrlRows - 1)
                 let centeredV = v - 0.5
+                // Transverse velvet billow (gives rounded volume instead of a flat plank)
+                let belly = sin(v * .pi) * 0.22
 
-                // Ribbon A (Foreground primary silk sheet)
+                // Ribbon A (Primary foreground velvet-watery veil)
                 let dispA = evaluateFFD(
                     u: u,
                     v: v,
-                    w: 0.35 + 0.3 * v,
+                    w: 0.32 + 0.34 * v,
                     time: simTime,
                     mode: mode,
                     param1: params.ffdParam1
                 )
                 let posA = SIMD3<Float>(
                     baseX + dispA.x,
-                    slopeY + dispA.y * ampScaleY + centeredV * 0.38,
-                    centeredV * ribbonDepthSpan + dispA.z
+                    slopeY + dispA.y * ampScaleY + centeredV * 0.34 + belly * sin(u * 4.2 - simTime * 0.7),
+                    centeredV * ribbonDepthSpan + dispA.z + belly
                 )
                 controlGridA[iu * ctrlRows + iv] = posA
 
-                // Ribbon B (Phase-shifted companion silk sheet that gracefully crosses Ribbon A, just like PS3 XMB)
+                // Ribbon B (Counter-twisting companion veil that weaves through Ribbon A)
                 let dispB = evaluateFFD(
                     u: u,
                     v: 1.0 - v,
-                    w: 0.68 - 0.25 * v,
-                    time: simTime * 0.86 + 3.7,
+                    w: 0.68 - 0.28 * v,
+                    time: simTime * 0.87 + 3.6,
                     mode: mode,
-                    param1: params.ffdParam1 + 1.2
+                    param1: params.ffdParam1 + 1.25
                 )
                 let posB = SIMD3<Float>(
                     baseX + dispB.x,
-                    slopeY + dispB.y * (ampScaleY * 0.92) - centeredV * 0.44 + 0.08,
-                    centeredV * (ribbonDepthSpan * 1.12) - dispB.z * 0.95 - 0.35
+                    slopeY + dispB.y * (ampScaleY * 0.90) - centeredV * 0.40 + 0.05 - belly * cos(u * 3.8 + simTime * 0.55),
+                    centeredV * (ribbonDepthSpan * 1.14) - dispB.z * 0.96 - 0.32
                 )
                 controlGridB[iu * ctrlRows + iv] = posB
+
+                // Ribbon C (Subtle deep watery caustic sub-layer for multi-fold liquid depth)
+                let dispC = evaluateFFD(
+                    u: u,
+                    v: v * 0.85 + 0.08,
+                    w: 0.50 + 0.20 * sin(v * .pi),
+                    time: simTime * 0.74 + 7.1,
+                    mode: mode,
+                    param1: params.ffdParam1 - 0.9
+                )
+                let posC = SIMD3<Float>(
+                    baseX + dispC.x * 1.1,
+                    slopeY + dispC.y * (ampScaleY * 0.78) + centeredV * 0.22 - 0.06,
+                    centeredV * (ribbonDepthSpan * 1.28) + dispC.z * 1.08 - 0.68
+                )
+                controlGridC[iu * ctrlRows + iv] = posC
             }
         }
 
         // Evaluate bicubic B-spline surface positions & analytical tangents/normals
-        tessellateRibbon(ribbonIndex: 0, grid: controlGridA, pinchScale: 1.0)
-        tessellateRibbon(ribbonIndex: 1, grid: controlGridB, pinchScale: 0.85)
+        tessellateRibbon(ribbonIndex: 0, grid: controlGridA, pinchScale: 0.95)
+        tessellateRibbon(ribbonIndex: 1, grid: controlGridB, pinchScale: 0.80)
+        tessellateRibbon(ribbonIndex: 2, grid: controlGridC, pinchScale: 0.52)
     }
 
     private func tessellateRibbon(ribbonIndex: Int, grid: [SIMD3<Float>], pinchScale: Float) {
@@ -269,8 +293,8 @@ public final class XMBSplineSimulator {
                 var nrm = simd_cross(dPdu, dPdv)
                 let len = simd_length(nrm)
                 if len > 1e-6 {
-                    // Preserve subtle inverse-area pinch factor so folded edges glow brighter (lines1.vpo!)
-                    let invPinch = simd_clamp(0.12 / (len + 0.04), 0.65, 1.55) * pinchScale
+                    // Authentic inverse-Jacobian caustic compression: compressed folds glow like liquid silk!
+                    let invPinch = simd_clamp(0.14 / (len + 0.032), 0.55, 1.85) * pinchScale
                     nrm = (nrm / len) * invPinch
                 } else {
                     nrm = SIMD3<Float>(0, 1, 0)
