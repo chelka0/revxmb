@@ -609,7 +609,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             fresnel: params.fresnel * brightnessMul,
             falloff: params.falloff,
             lineShader: Int32(params.lineShader),
-            radianceGain: 2.45
+            radianceGain: 1.55
         )
 
         // ====================================================================

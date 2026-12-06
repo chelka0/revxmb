@@ -283,11 +283,11 @@ fragment float4 background_fragment(
 // ----------------------------------------------------------------------------
 
 struct WaveVarying {
-    float4 position [[position]]; // `o[POS]`  = `oldpos`
+    float4 position [[position]]; // `o[POS]`  = pre-projected clip-space `oldpos`
     float2 tex0;                  // `o[TEX0]` = `float2(oldcrd.x, atten)`
     float4 tex1;                  // `o[TEX1]` = `float4(_Fresnel*atten, _Brightness*atten, |dot(E,N)|*atten, oldcrd.y)`
-    float3 clipPos3;              // Interpolated `oldpos.xyz` for smooth per-pixel `|E·N|` without polygon faceting
-    float3 clipNrm3;              // Interpolated `oldnrm.xyz` for smooth per-pixel `|E·N|` & `atten`
+    float3 viewPos3;              // Interpolated view-space position `(vx, vy, nw)` for zero-facet per-pixel Fresnel
+    float3 viewNrm3;              // Interpolated view-space patch Jacobian `oldnrm.xyz`
     float screenX;                // Normalized `[0..1]` horizontal coordinate for `LinesController.vpo` `hgradcol`
 };
 
@@ -297,38 +297,40 @@ vertex WaveVarying wave_vertex(
     constant WaveUniforms &u [[buffer(1)]]
 ) {
     WaveVertex vin = vertices[vid];
-    float4 oldpos = vin.oldpos;
+    float4 clipPos = vin.oldpos;
+    // View-space position reconstructed from packed `(vx, vy, viewZ)` (`vin.oldcrd.zw`, `vin.oldnrm.w`)
+    float3 viewPos = float3(vin.oldcrd.z, vin.oldcrd.w, vin.oldnrm.w);
     float3 oldnrm = vin.oldnrm.xyz;
     float2 oldcrd = vin.oldcrd.xy;
 
     // Exact instruction-by-instruction port of disassembled `lib/moyou/lines1.vpo` (00..18):
     //   03: R1.x = dot(oldnrm.xyz, oldnrm.xyz)
-    //   04: R1.y = dot(oldpos.xyz, oldpos.xyz)
+    //   04: R1.y = dot(viewPos, viewPos)
     //   05: R1.x = rsqrt(R1.x)                  || R0.y = _Brightness
     //   06: R1.w = rsqrt(R1.y)                  || R0.x = _Fresnel
     //   07: R2.xyz = oldnrm.xyz * R1.x          (N = normalize(oldnrm))
-    //   08: R1.xyz = oldpos.xyz * R1.w          (E = normalize(oldpos.xyz))
+    //   08: R1.xyz = viewPos * R1.w             (E = normalize(viewPos))
     //   09: R0.z = dot(E, N)
     //   10: R0.w = dot(E, oldnrm.xyz)
-    //   12: R0.w = R1.w * abs(R0.w)             (|dot(E, oldnrm)| / length(oldpos.xyz))
+    //   12: R0.w = R1.w * abs(R0.w)             (|dot(E, oldnrm)| / length(viewPos))
     //   14: R0.z = abs(R0.z)                    (|dot(E, N)|)
     //   16: R0.w = R0.w * _MipmapBias           (atten)
     //   17: o[TEX1].xyz = float3(_Fresnel, _Brightness, |dot(E, N)|) * atten
     //   18: o[TEX0].xy  = float2(oldcrd.x, atten)
     float nrmLenSq = max(dot(oldnrm, oldnrm), 1e-12);
-    float posLenSq = max(dot(oldpos.xyz, oldpos.xyz), 1e-8);
+    float posLenSq = max(dot(viewPos, viewPos), 1e-8);
     float invNrmLen = rsqrt(nrmLenSq);
     float invPosLen = rsqrt(posLenSq);
 
     float3 N = oldnrm * invNrmLen;
-    float3 E = oldpos.xyz * invPosLen;
+    float3 E = viewPos * invPosLen;
 
     float absEdotN = abs(dot(E, N));
     float absEdotOldNrm = abs(dot(E, oldnrm));
     float atten = (absEdotOldNrm * invPosLen) * u.mipmapBias;
 
     WaveVarying out;
-    out.position = oldpos;
+    out.position = clipPos;
     out.tex0 = float2(oldcrd.x, atten);
     out.tex1 = float4(
         u.fresnel * atten,
@@ -336,9 +338,9 @@ vertex WaveVarying wave_vertex(
         absEdotN * atten,
         oldcrd.y
     );
-    out.clipPos3 = oldpos.xyz;
-    out.clipNrm3 = oldnrm;
-    float ndcX = oldpos.x / max(oldpos.w, 1e-4);
+    out.viewPos3 = viewPos;
+    out.viewNrm3 = oldnrm;
+    float ndcX = clipPos.x / max(clipPos.w, 1e-4);
     out.screenX = saturate(ndcX * 0.5 + 0.5);
     return out;
 }
@@ -351,18 +353,18 @@ fragment float4 wave_fragment(
     sampler linearRepeat [[sampler(0)]],
     sampler linearClamp [[sampler(1)]]
 ) {
-    // Re-evaluate `E`, `N`, and `atten` from interpolated `oldpos.xyz` & `oldnrm.xyz`
-    // using the exact `lines1.vpo` equations so curved grazing silhouettes have zero triangle faceting
-    // even on 4K/5K Retina displays while remaining mathematically identical to `lines1.vpo`!
-    float nrmLenSq = max(dot(in.clipNrm3, in.clipNrm3), 1e-12);
-    float posLenSq = max(dot(in.clipPos3, in.clipPos3), 1e-8);
+    // Re-evaluate `E`, `N`, and `atten` per pixel from interpolated view-space `viewPos3` & `viewNrm3`
+    // using the exact `lines1.vpo` formulas — eliminates polygon faceting on 4K/5K Retina displays
+    // while keeping `TEX1.z = |E·N| * atten` locked to `freslut.png` (`R` spike at `0.045`, `G` bell at `0.50`)!
+    float nrmLenSq = max(dot(in.viewNrm3, in.viewNrm3), 1e-12);
+    float posLenSq = max(dot(in.viewPos3, in.viewPos3), 1e-8);
     float invNrmLen = rsqrt(nrmLenSq);
     float invPosLen = rsqrt(posLenSq);
-    float3 N = in.clipNrm3 * invNrmLen;
-    float3 E = in.clipPos3 * invPosLen;
+    float3 N = in.viewNrm3 * invNrmLen;
+    float3 E = in.viewPos3 * invPosLen;
 
     float absEdotN = abs(dot(E, N));
-    float atten = (abs(dot(E, in.clipNrm3)) * invPosLen) * u.mipmapBias;
+    float atten = (abs(dot(E, in.viewNrm3)) * invPosLen) * u.mipmapBias;
     float4 tex1 = float4(
         u.fresnel * atten,
         u.brightness * atten,
@@ -372,41 +374,39 @@ fragment float4 wave_fragment(
 
     // Exact instruction-by-instruction port of disassembled `lib/moyou/lines1.fpo` (0x000..0x140):
     //   H0.x  = fract(TEX0.x * _Spacing)
-    //   H0.w  = 1.0 - _Thinness   (guarded for PS3 `THINNESS = 1.0` division-by-zero behavior -> continuous stripe phase)
-    //   R1.xy = _FresLUT.sample(linearClamp, float2(TEX1.z, TEX1.w)).xy
-    //   R0.x  = _Stripes(u_stripe, atten)
+    //   R1.xy = _FresLUT.sample(linearClamp, float2(TEX1.z, 0.5)).rg
+    //   R0.x  = _Stripes(u_stripe)
     //   H0.zw = R1.xy * TEX1.xy   -> (fres.r * _Fresnel * atten, fres.g * _Brightness * atten)
     //   H0.w  = H0.w * R0.x + H0.z
     //   wave_val = H0.w * TEX1.w
     float rawCoord = in.tex0.x * u.spacing;
     float fracStripe = fract(rawCoord);
-    float uStripe;
-    if (u.thinness < 0.999) {
-        uStripe = saturate((fracStripe - u.thinness) / max(1.0 - u.thinness, 1e-4));
-    } else {
-        uStripe = fracStripe;
-    }
+    float uStripe = (u.thinness < 0.999)
+        ? saturate((fracStripe - u.thinness) / max(1.0 - u.thinness, 1e-4))
+        : fracStripe;
 
-    // Hardware MIP-filtered `_Stripes` lookup (`TEX0.y = atten` + screen-space derivative `fwidth` anti-aliasing):
-    // Produces the 408 razor-fine moire-free longitudinal silk threads when ribbon faces camera (`atten` high)
-    // and smoothly pre-filters to its 0.5 integral when compressed sub-pixel at grazing folds (`atten` low)!
+    // Anti-aliased longitudinal silk threads (`freslutstripes.png`, 512x1):
+    // Sharp individual micro-fibers (`_Spacing = 407.658`) across open ribbon faces (`atten` high),
+    // smoothly pre-filtering to their 0.5 integral when compressed sub-pixel along grazing folds!
     float pxFreq = length(float2(dfdx(rawCoord), dfdy(rawCoord)));
-    float mipFade = exp(-1.45 * pxFreq * pxFreq);
-    float attenFade = saturate((atten - 0.05) / 0.52);
-    float stripeTexVal = stripesTex.sample(linearRepeat, float2(uStripe, clamp(1.0 - attenFade, 0.0, 1.0))).r;
-    float stripeAnalytic = 0.5 + 0.5 * cos(6.2831853 * uStripe);
-    float stripe = mix(0.5, mix(stripeAnalytic, stripeTexVal, 0.25), mipFade * attenFade);
+    float mipFade = exp(-1.35 * pxFreq * pxFreq);
+    float attenFade = saturate((atten - 0.03) / 0.36);
+    float stripeLut = stripesTex.sample(linearRepeat, float2(uStripe, 0.5)).r;
+    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.85);
 
     // Sample authentic PS3 `freslut.png` (512x1):
-    //   - `R` channel (`fres.x`) spikes to `1.0` at `TEX1.z ≈ 0.045` -> razor-sharp luminous grazing fold rim!
-    //   - `G` channel (`fres.y`) arches smoothly to `1.0` at `TEX1.z ≈ 0.50` -> translucent silky ribbon body!
-    float2 fres = fresLutTex.sample(linearClamp, float2(clamp(tex1.z, 0.0, 1.0), clamp(tex1.w, 0.0, 1.0))).rg;
+    //   - `R` (`fres.x`): razor-sharp caustic spike (`255` at texel `23/511 ≈ 0.045`) on grazing 3D folds!
+    //   - `G` (`fres.y`): translucent silk body bell (`255` at texel `256/511 ≈ 0.50`)!
+    float2 fres = fresLutTex.sample(linearClamp, float2(clamp(tex1.z, 0.0, 1.0), 0.5)).rg;
 
-    float rimTerm = fres.x * tex1.x;            // `fres.r * (_Fresnel * atten)`
-    float bodyTerm = fres.y * tex1.y * stripe;  // `fres.g * (_Brightness * atten) * stripe`
+    // Grazing-angle Fresnel boost along silhouette folds (`LinesEdge.fpo` silk sheen)
+    float edgeSheen = pow(1.0 - absEdotN, 5.0) * saturate(atten * 5.0) * (0.28 * u.fresnel);
+
+    float rimTerm = fres.x * tex1.x + edgeSheen;  // Caustic fold highlight
+    float bodyTerm = fres.y * tex1.y * stripe;    // Translucent 408-thread silk body
     float waveVal = (bodyTerm + rimTerm) * saturate(tex1.w) * u.radianceGain;
 
-    // Exact `LinesController.vpo` + `LinesController.fpo` horizontal tint (`abs(hgradcol) * wave_val`):
+    // Exact `LinesController.vpo` + `LinesControllerQuin.fpo` horizontal tint (`abs(hgradcol) * wave_val`):
     float3 hgradCol = abs(mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenX));
     float3 hdrWave = waveVal * hgradCol;
 
