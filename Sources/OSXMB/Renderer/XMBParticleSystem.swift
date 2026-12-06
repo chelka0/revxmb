@@ -72,11 +72,11 @@ public final class XMBParticleSystem {
         if let verts = splineVertices, !verts.isEmpty {
             let idx = Int(nextFloat01() * Float(verts.count - 1))
             let v = verts[idx]
-            // Transform from local wave coords to camera/world space tightly hugging the wave ribbon (~z = -6.4)
+            // `v.vx`, `v.vy`, `v.nw` hold exact view-space coordinates of the deformed PS3 B-spline ribbon!
             spawnPos = SIMD3<Float>(
-                v.px * 0.80 + nextSignedFloat() * 0.28,
-                v.py * 0.85 + params.pos.y * 0.38 + nextSignedFloat() * 0.18,
-                v.pz + params.pos.z + nextSignedFloat() * 0.85
+                v.vx + nextSignedFloat() * 0.24,
+                v.vy + nextSignedFloat() * 0.16,
+                v.nw + nextSignedFloat() * 0.65
             )
         } else {
             spawnPos = SIMD3<Float>(

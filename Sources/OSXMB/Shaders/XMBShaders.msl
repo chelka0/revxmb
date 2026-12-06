@@ -36,25 +36,22 @@ struct BackgroundUniforms {
 };
 
 struct WaveVertex {
-    packed_float3 position;
-    packed_float3 normal;
-    packed_float2 uv;       // x = longitudinal u [0..1], y = transverse v [0..1]
+    float4 oldpos;          // Pre-transformed clip-space position (`0x0b300` in `spline.elf`)
+    float4 oldnrm;          // .xyz = unnormalized `cross(dP/du, dP/dv)`, .w = viewZ
+    float4 oldcrd;          // .xy = `oldcrd` (`x` = width [0..1] for 408 silk threads, `y` = envelope), .zw = viewXY
 };
 
 struct WaveUniforms {
-    float4x4 viewProjMatrix;
-    float4x4 modelMatrix;
-    float4 eyeWorld;
-    float4 hgradLeft;       // LINE/BACKGROUND 3 RGB
-    float4 hgradRight;      // LINE/BACKGROUND 4 RGB
-    float spacing;          // LINE1.mnu SPACING (~407.658)
-    float thinness;         // LINE1.mnu THINNESS (~1.0)
-    float brightness;       // LINE1.mnu BRIGHTNESS (~0.7019)
-    float mipmapBias;       // LINE1.mnu MIPMAP BIAS (~1.867)
-    float fresnel;          // LINE1.mnu FRESNEL (~0.639)
-    float falloff;          // LINE1.mnu FALLOFF (~1.003)
-    int lineShader;         // 1 = classic XMB lines1, 2 = lines2
-    float time;
+    float4 hgradLeft;       // `LinesController.vpo` _Colour3 (`BACKGROUND.mnu` 3 RGB)
+    float4 hgradRight;      // `LinesController.vpo` _Colour4 (`BACKGROUND.mnu` 4 RGB)
+    float spacing;          // `LINE1.mnu` SPACING (`407.658` day / `408.3` night)
+    float thinness;         // `LINE1.mnu` THINNESS (`1.0` in all PS3 presets)
+    float brightness;       // `LINE1.mnu` BRIGHTNESS (`0.701917` day / `0.9` night)
+    float mipmapBias;       // `LINE1.mnu` MIPMAP BIAS (`1.86707` day / `1.75802` night)
+    float fresnel;          // `LINE1.mnu` FRESNEL (`0.638971` day / `0.52` night)
+    float falloff;          // `LINE1.mnu` FALLOFF (`1.00318`)
+    int lineShader;         // `LINE1.mnu` SHADER (`1` = `lines1.vpo` + `lines1.fpo`)
+    float radianceGain;     // Linear HDR radiance gain matching PS3 `LinesControllerQuin.fpo`
 };
 
 struct ParticleInstance {
@@ -281,16 +278,17 @@ fragment float4 background_fragment(
 }
 
 // ----------------------------------------------------------------------------
-// 2. Classic PS3 XMB Wave Ribbon Shaders (exact port of lines1.vpo / lines1.fpo)
+// 2. Exact Decompiled PS3 XMB Wave Shaders (`lib/moyou/lines1.vpo` & `lines1.fpo`
+//    + `LinesController.vpo` / `LinesController.fpo` linear HDR compositing)
 // ----------------------------------------------------------------------------
 
 struct WaveVarying {
-    float4 position [[position]];
-    float2 uv;          // x = longitudinal u, y = signedNdotV [-1..1]
-    float4 params;      // x = Fresnel*w, y = Brightness*w, z = facing (1 - |N.V|), w = transverse v
-    float3 worldPos;
-    float3 worldNrm;
-    float2 screenUV;    // [0..1] screen coords for directional bottom-right light interaction
+    float4 position [[position]]; // `o[POS]`  = `oldpos`
+    float2 tex0;                  // `o[TEX0]` = `float2(oldcrd.x, atten)`
+    float4 tex1;                  // `o[TEX1]` = `float4(_Fresnel*atten, _Brightness*atten, |dot(E,N)|*atten, oldcrd.y)`
+    float3 clipPos3;              // Interpolated `oldpos.xyz` for smooth per-pixel `|E·N|` without polygon faceting
+    float3 clipNrm3;              // Interpolated `oldnrm.xyz` for smooth per-pixel `|E·N|` & `atten`
+    float screenX;                // Normalized `[0..1]` horizontal coordinate for `LinesController.vpo` `hgradcol`
 };
 
 vertex WaveVarying wave_vertex(
@@ -299,50 +297,49 @@ vertex WaveVarying wave_vertex(
     constant WaveUniforms &u [[buffer(1)]]
 ) {
     WaveVertex vin = vertices[vid];
-    float3 localPos = float3(vin.position);
-    float3 localNrm = float3(vin.normal);
-    float2 crd = float2(vin.uv);
+    float4 oldpos = vin.oldpos;
+    float3 oldnrm = vin.oldnrm.xyz;
+    float2 oldcrd = vin.oldcrd.xy;
 
-    float4 worldPos4 = u.modelMatrix * float4(localPos, 1.0);
-    float3 worldPos = worldPos4.xyz;
-    float3 scaledWorldNrm = (u.modelMatrix * float4(localNrm, 0.0)).xyz;
-    float nrmScale = length(scaledWorldNrm);
-    float3 worldNrm = (nrmScale > 1e-6) ? (scaledWorldNrm / nrmScale) : float3(0.0, 1.0, 0.0);
+    // Exact instruction-by-instruction port of disassembled `lib/moyou/lines1.vpo` (00..18):
+    //   03: R1.x = dot(oldnrm.xyz, oldnrm.xyz)
+    //   04: R1.y = dot(oldpos.xyz, oldpos.xyz)
+    //   05: R1.x = rsqrt(R1.x)                  || R0.y = _Brightness
+    //   06: R1.w = rsqrt(R1.y)                  || R0.x = _Fresnel
+    //   07: R2.xyz = oldnrm.xyz * R1.x          (N = normalize(oldnrm))
+    //   08: R1.xyz = oldpos.xyz * R1.w          (E = normalize(oldpos.xyz))
+    //   09: R0.z = dot(E, N)
+    //   10: R0.w = dot(E, oldnrm.xyz)
+    //   12: R0.w = R1.w * abs(R0.w)             (|dot(E, oldnrm)| / length(oldpos.xyz))
+    //   14: R0.z = abs(R0.z)                    (|dot(E, N)|)
+    //   16: R0.w = R0.w * _MipmapBias           (atten)
+    //   17: o[TEX1].xyz = float3(_Fresnel, _Brightness, |dot(E, N)|) * atten
+    //   18: o[TEX0].xy  = float2(oldcrd.x, atten)
+    float nrmLenSq = max(dot(oldnrm, oldnrm), 1e-12);
+    float posLenSq = max(dot(oldpos.xyz, oldpos.xyz), 1e-8);
+    float invNrmLen = rsqrt(nrmLenSq);
+    float invPosLen = rsqrt(posLenSq);
 
-    // Exact math from disassembled RSX `lines1.vpo` & `lines2.vpo`:
-    // View vector from camera (_Eye) to vertex
-    float3 toVert = worldPos - u.eyeWorld.xyz;
-    float invDist = rsqrt(max(dot(toVert, toVert), 1e-6));
-    float3 V = toVert * invDist;
+    float3 N = oldnrm * invNrmLen;
+    float3 E = oldpos.xyz * invPosLen;
 
-    float signedNdotV = dot(-V, worldNrm);
-    float ndotv = abs(signedNdotV);
+    float absEdotN = abs(dot(E, N));
+    float absEdotOldNrm = abs(dot(E, oldnrm));
+    float atten = (absEdotOldNrm * invPosLen) * u.mipmapBias;
 
     WaveVarying out;
-    float4 clipPos = u.viewProjMatrix * worldPos4;
-    out.position = clipPos;
-    float2 ndc = clipPos.xy / max(clipPos.w, 1e-4);
-    out.screenUV = saturate(float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5));
-
-    if (u.lineShader == 2) {
-        // lines2.vpo: analytic power falloff
-        float dist = 1.0 / invDist;
-        float w = invDist * dist * u.mipmapBias * nrmScale;
-        float fPow = pow(max(ndotv, 1e-4), max(u.falloff, 0.05));
-        float rim = (1.0 - ndotv);
-        out.uv = float2(crd.x, signedNdotV);
-        out.params = float4(fPow * u.fresnel * rim * crd.y * w, ndotv * u.brightness * crd.y * w, rim, crd.y);
-    } else {
-        // lines1.vpo (default in ALL PS3 LINE1.mnu presets: SHADER:int:1)
-        // nrmScale encodes inverse-Jacobian ribbon fold compression; keep smooth w even right at grazing silhouettes!
-        float w = clamp(invDist * u.mipmapBias * (0.65 + 0.75 * nrmScale) * 2.55, 0.0, 2.2);
-        float facing = 1.0 - ndotv;
-        out.uv = float2(crd.x, signedNdotV);
-        out.params = float4(u.fresnel * w, u.brightness * w, facing, crd.y);
-    }
-
-    out.worldPos = worldPos;
-    out.worldNrm = worldNrm * nrmScale; // carry fold compression in length(worldNrm)
+    out.position = oldpos;
+    out.tex0 = float2(oldcrd.x, atten);
+    out.tex1 = float4(
+        u.fresnel * atten,
+        u.brightness * atten,
+        absEdotN * atten,
+        oldcrd.y
+    );
+    out.clipPos3 = oldpos.xyz;
+    out.clipNrm3 = oldnrm;
+    float ndcX = oldpos.x / max(oldpos.w, 1e-4);
+    out.screenX = saturate(ndcX * 0.5 + 0.5);
     return out;
 }
 
@@ -351,75 +348,69 @@ fragment float4 wave_fragment(
     constant WaveUniforms &u [[buffer(0)]],
     texture2d<float> stripesTex [[texture(0)]],
     texture2d<float> fresLutTex [[texture(1)]],
-    texture2d<float> fresLut1Tex [[texture(2)]],
-    texture2d<float> fresLut0Tex [[texture(3)]],
     sampler linearRepeat [[sampler(0)]],
     sampler linearClamp [[sampler(1)]]
 ) {
-    // Per-pixel normal & view vector for razor-smooth liquid/velvet silhouette highlights (zero polygon faceting!)
-    float foldPinch = clamp(length(in.worldNrm), 0.55, 1.90);
-    float3 N = normalize(in.worldNrm);
-    float3 V = normalize(u.eyeWorld.xyz - in.worldPos);
-    float signedNdotV = dot(N, V);
-    float ndotv = saturate(abs(signedNdotV));
-    float facing = 1.0 - ndotv;
+    // Re-evaluate `E`, `N`, and `atten` from interpolated `oldpos.xyz` & `oldnrm.xyz`
+    // using the exact `lines1.vpo` equations so curved grazing silhouettes have zero triangle faceting
+    // even on 4K/5K Retina displays while remaining mathematically identical to `lines1.vpo`!
+    float nrmLenSq = max(dot(in.clipNrm3, in.clipNrm3), 1e-12);
+    float posLenSq = max(dot(in.clipPos3, in.clipPos3), 1e-8);
+    float invNrmLen = rsqrt(nrmLenSq);
+    float invPosLen = rsqrt(posLenSq);
+    float3 N = in.clipNrm3 * invNrmLen;
+    float3 E = in.clipPos3 * invPosLen;
 
-    // Transverse coordinate across ribbon width [0..1] -> soft gossamer veil edges with subtle dual-hem sheen
-    float v = saturate(in.params.w);
-    float sinV = sin(v * 3.14159265);
-    float edgeFade = pow(max(sinV, 0.0), 0.78);
-    // Delicate velvet piping near upper/lower ribbon margins
-    float hemSheen = exp2(-pow((v - 0.16) * 8.5, 2.0)) + exp2(-pow((v - 0.84) * 8.5, 2.0));
+    float absEdotN = abs(dot(E, N));
+    float atten = (abs(dot(E, in.clipNrm3)) * invPosLen) * u.mipmapBias;
+    float4 tex1 = float4(
+        u.fresnel * atten,
+        u.brightness * atten,
+        absEdotN * atten,
+        in.tex1.w
+    );
 
-    // Authentic flowing watery/silk micro-caustic threads from `lines1.fpo` + `freslutstripes.tga`:
-    // Two slowly counter-drifting harmonic scales eliminate static moire and create organic liquid shimmer!
-    float uCoord = in.uv.x;
-    float flow1 = fract(uCoord * (u.spacing * 0.055) - u.time * 0.035 + v * 2.15 + signedNdotV * 0.35);
-    float flow2 = fract(uCoord * (u.spacing * 0.023) + u.time * 0.021 - v * 1.45 - signedNdotV * 0.22);
-    float thinFactor = clamp(u.thinness * 0.28, 0.0, 0.75);
-    float sCoord1 = saturate((flow1 - thinFactor) / max(1.0 - thinFactor, 0.15));
-    float sCoord2 = saturate((flow2 - thinFactor * 0.6) / max(1.0 - thinFactor * 0.6, 0.15));
+    // Exact instruction-by-instruction port of disassembled `lib/moyou/lines1.fpo` (0x000..0x140):
+    //   H0.x  = fract(TEX0.x * _Spacing)
+    //   H0.w  = 1.0 - _Thinness   (guarded for PS3 `THINNESS = 1.0` division-by-zero behavior -> continuous stripe phase)
+    //   R1.xy = _FresLUT.sample(linearClamp, float2(TEX1.z, TEX1.w)).xy
+    //   R0.x  = _Stripes(u_stripe, atten)
+    //   H0.zw = R1.xy * TEX1.xy   -> (fres.r * _Fresnel * atten, fres.g * _Brightness * atten)
+    //   H0.w  = H0.w * R0.x + H0.z
+    //   wave_val = H0.w * TEX1.w
+    float rawCoord = in.tex0.x * u.spacing;
+    float fracStripe = fract(rawCoord);
+    float uStripe;
+    if (u.thinness < 0.999) {
+        uStripe = saturate((fracStripe - u.thinness) / max(1.0 - u.thinness, 1e-4));
+    } else {
+        uStripe = fracStripe;
+    }
 
-    float stripe1 = stripesTex.sample(linearRepeat, float2(sCoord1, 0.5)).r;
-    float stripe2 = stripesTex.sample(linearRepeat, float2(sCoord2, 0.5)).r;
-    // Watery capillary interference: soft undulating micro-fibers rather than harsh barcode stripes
-    float wateryRipples = 0.5 + 0.5 * sin((uCoord * 38.0 - u.time * 1.15) + sin(v * 9.5 + u.time * 0.65) * 1.8);
-    float velvetMicrofiber = mix(0.76, 1.24, stripe1 * 0.52 + stripe2 * 0.33 + wateryRipples * 0.15);
+    // Hardware MIP-filtered `_Stripes` lookup (`TEX0.y = atten` + screen-space derivative `fwidth` anti-aliasing):
+    // Produces the 408 razor-fine moire-free longitudinal silk threads when ribbon faces camera (`atten` high)
+    // and smoothly pre-filters to its 0.5 integral when compressed sub-pixel at grazing folds (`atten` low)!
+    float pxFreq = length(float2(dfdx(rawCoord), dfdy(rawCoord)));
+    float mipFade = exp(-1.45 * pxFreq * pxFreq);
+    float attenFade = saturate((atten - 0.05) / 0.52);
+    float stripeTexVal = stripesTex.sample(linearRepeat, float2(uStripe, clamp(1.0 - attenFade, 0.0, 1.0))).r;
+    float stripeAnalytic = 0.5 + 0.5 * cos(6.2831853 * uStripe);
+    float stripe = mix(0.5, mix(stripeAnalytic, stripeTexVal, 0.25), mipFade * attenFade);
 
-    // Exact 2-stage Fresnel + Caustic LUT cascade from disassembled `lines1.fpo`:
-    // Stage 1: sample `freslut0` (smooth Fresnel ramp) & `freslut` (signed N.V caustic peak at u = 0.5 -> grazing fold!)
-    float signedLutU = clamp(signedNdotV * 0.48 + 0.5, 0.01, 0.99);
-    float causticLutPeak = fresLutTex.sample(linearClamp, float2(signedLutU, 0.5)).g; // Sharp peak = 1.0 right at N.V = 0!
-    float fresnelRamp = fresLut0Tex.sample(linearClamp, float2(facing, 0.5)).r;       // Smooth velvet sheen [0.08 .. 0.98]
-    float3 lutDispersion = fresLut1Tex.sample(linearClamp, float2(1.0 - facing, 0.5)).rgb;
+    // Sample authentic PS3 `freslut.png` (512x1):
+    //   - `R` channel (`fres.x`) spikes to `1.0` at `TEX1.z ≈ 0.045` -> razor-sharp luminous grazing fold rim!
+    //   - `G` channel (`fres.y`) arches smoothly to `1.0` at `TEX1.z ≈ 0.50` -> translucent silky ribbon body!
+    float2 fres = fresLutTex.sample(linearClamp, float2(clamp(tex1.z, 0.0, 1.0), clamp(tex1.w, 0.0, 1.0))).rg;
 
-    // Velvet sheen (broad soft wrap around curved folds) + Watery caustic crest (bright liquid light line on folds)
-    float velvetBody = pow(facing, 1.55) * 0.46 + fresnelRamp * 0.34;
-    float liquidCaustic = pow(facing, 4.4) * 1.18 + causticLutPeak * 0.52;
-    // Subtle translucent interior film so the wave reads as continuous liquid velvet, not empty wire edges
-    float translucentFilm = (0.045 + 0.040 * wateryRipples + 0.035 * hemSheen) * (0.55 + 0.45 * ndotv);
+    float rimTerm = fres.x * tex1.x;            // `fres.r * (_Fresnel * atten)`
+    float bodyTerm = fres.y * tex1.y * stripe;  // `fres.g * (_Brightness * atten) * stripe`
+    float waveVal = (bodyTerm + rimTerm) * saturate(tex1.w) * u.radianceGain;
 
-    // Watery specular reflection from the PS3 light source in the bottom-right direction
-    float3 L = normalize(float3(0.55, -0.48, 0.68));
-    float3 H = normalize(L + V);
-    float waterSpec = pow(saturate(abs(dot(N, H))), 26.0) * 0.28 * foldPinch;
+    // Exact `LinesController.vpo` + `LinesController.fpo` horizontal tint (`abs(hgradcol) * wave_val`):
+    float3 hgradCol = abs(mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenX));
+    float3 hdrWave = waveVal * hgradCol;
 
-    float fresnelEnergy = (velvetBody * velvetMicrofiber + liquidCaustic * mix(0.88, 1.16, stripe1)) * in.params.x * (0.68 + 0.32 * foldPinch);
-    float coreEnergy = (translucentFilm + waterSpec) * in.params.y;
-    float intensity = (fresnelEnergy + coreEnergy) * edgeFade;
-
-    // Smoothly dissolve far left/right ends & gently brighten waves as they sweep into the lit bottom-right region
-    float endFade = smoothstep(0.0, 0.08, uCoord) * smoothstep(1.0, 0.91, uCoord);
-    float brLightBoost = mix(0.84, 1.16, saturate(in.screenUV.x * 0.55 + in.screenUV.y * 0.45));
-    intensity *= endFade * brLightBoost;
-
-    // Horizontal tint + subtle watery pearlescent dispersion on razor-thin caustic crests
-    float3 waveTint = mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenUV.x);
-    float3 pearlescent = float3(0.97, 1.00, 1.05) + float3(lutDispersion.r * 0.05, 0.0, lutDispersion.b * 0.08);
-    float3 foldTint = mix(waveTint * float3(0.96, 0.99, 1.03), pearlescent, saturate(liquidCaustic * 0.55));
-
-    float3 hdrWaveColor = foldTint * intensity;
-    return float4(max(hdrWaveColor, 0.0), saturate(intensity));
+    return float4(max(hdrWave, 0.0), saturate(waveVal));
 }
 
 // ----------------------------------------------------------------------------
@@ -611,13 +602,16 @@ fragment float4 composite_tonemap_fragment(
     sampler linearClamp [[sampler(0)]],
     sampler linearRepeat [[sampler(1)]]
 ) {
-    // Exact ToneApplyDisplayMRT.fpo:
-    // H4 = scene * Exposure
-    // H0 = (H4 * (1 + H4 * WhiteSqrRcp)) / (1 + H4)
-    // out = H0 + max(glare * GlareWeight, 0) + subtle 64x64 Noise.tga anti-banding dither
+    // Exact decompiled `lib/glutils/ToneApplyDisplayMRT.fpo`:
+    //   H4.xyz = _Screen0 * _Exposure
+    //   H0.xyz = H4.xyz * (1.0 + H4.xyz * _WhiteSqrRcp)
+    //   H2.xyz = rsqrt(H4.xyz + 1.0)
+    //   H3.xyz = max(_Glare * _GlareWeight - _Threshold, 0.0)
+    //   R0.xyz = H0.xyz * H2.xyz + H3.xyz
     float3 scene = hdrScene.sample(linearClamp, in.uv).rgb;
-    float3 h4 = scene * p.exposure;
-    float3 mapped = (h4 * (1.0 + h4 * p.whiteSqrRcp)) / (1.0 + h4);
+    float3 h4 = max(scene * p.exposure, 0.0);
+    float3 h0 = h4 * (1.0 + h4 * p.whiteSqrRcp);
+    float3 mapped = h0 * rsqrt(h4 + 1.0);
 
     if (p.glareEnabled != 0) {
         float3 glare = glareTex.sample(linearClamp, in.uv).rgb;

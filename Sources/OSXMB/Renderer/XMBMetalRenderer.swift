@@ -23,9 +23,6 @@ private struct MetalBackgroundUniforms {
 }
 
 private struct MetalWaveUniforms {
-    var viewProjMatrix: simd_float4x4
-    var modelMatrix: simd_float4x4
-    var eyeWorld: SIMD4<Float>
     var hgradLeft: SIMD4<Float>
     var hgradRight: SIMD4<Float>
     var spacing: Float
@@ -35,7 +32,7 @@ private struct MetalWaveUniforms {
     var fresnel: Float
     var falloff: Float
     var lineShader: Int32
-    var time: Float
+    var radianceGain: Float
 }
 
 private struct MetalParticleUniforms {
@@ -243,7 +240,7 @@ public final class XMBSharedGPUCore {
         self.pointTex = loadTex("textures/particles/point.png")
 
         // Initialize Spline & Particle simulators + triple-buffered dynamic Metal buffers
-        self.splineSim = XMBSplineSimulator(numU: 260, numV: 52)
+        self.splineSim = XMBSplineSimulator(numU: 256, numV: 128)
         self.particleSim = XMBParticleSystem(maxParticles: 900)
 
         let idxBytes = splineSim.indices.count * MemoryLayout<UInt32>.stride
@@ -258,7 +255,7 @@ public final class XMBSharedGPUCore {
         }
 
         // Prime initial frame
-        stepSimulationIfNeeded(now: CACurrentMediaTime(), settings: XMBSettings.shared)
+        stepSimulationIfNeeded(now: CACurrentMediaTime(), aspect: 16.0 / 9.0, settings: XMBSettings.shared)
     }
 
     // MARK: - Texture Loading via CoreGraphics (deterministic linear RGBA8, no sRGB gamma distortion)
@@ -321,7 +318,7 @@ public final class XMBSharedGPUCore {
 
     // MARK: - Per-Frame Simulation Update (deduplicated across multi-display renderers)
 
-    fileprivate func stepSimulationIfNeeded(now: CFTimeInterval, settings: XMBSettings) {
+    fileprivate func stepSimulationIfNeeded(now: CFTimeInterval, aspect: Float, settings: XMBSettings) {
         // Deduplicate within 4ms so 2-3 monitors share the exact same CPU B-spline & particle step!
         if abs(now - lastSimTimestamp) < 0.004 && lastSimTimestamp > 0 {
             return
@@ -336,8 +333,9 @@ public final class XMBSharedGPUCore {
         lastSimTimestamp = now
 
         let speedMul = Float(settings.waveSpeedMultiplier)
+        let simDt = settings.isPaused ? 0.0 : (rawDt * speedMul)
         if !settings.isPaused {
-            accumulatedTime += rawDt * speedMul
+            accumulatedTime += simDt
         }
 
         // Resolve active PS3 .mnu parameters
@@ -347,7 +345,13 @@ public final class XMBSharedGPUCore {
         currentFrameSlot = (currentFrameSlot + 1) % maxFramesInFlight
         let ffdOverride: Int? = settings.overrideFFDShader ? settings.ffdShaderMode : nil
 
-        splineSim.update(time: accumulatedTime, params: resolved, ffdModeOverride: ffdOverride)
+        splineSim.update(
+            time: accumulatedTime,
+            dt: simDt,
+            aspect: aspect,
+            params: resolved,
+            ffdModeOverride: ffdOverride
+        )
         let vBuf = vertexBuffers[currentFrameSlot]
         splineSim.vertices.withUnsafeBytes { rawPtr in
             if let base = rawPtr.baseAddress {
@@ -550,12 +554,13 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        // Advance shared spline & particle simulation once for this frame timestamp
-        core.stepSimulationIfNeeded(now: CACurrentMediaTime(), settings: settings)
+        let aspect = Float(size.width / max(size.height, 1.0))
+
+        // Advance shared PS3 SPU `spline.elf` + particle simulation once for this frame timestamp
+        core.stepSimulationIfNeeded(now: CACurrentMediaTime(), aspect: aspect, settings: settings)
 
         let params = core.currentResolvedParams
         let slot = core.currentFrameSlot
-        let aspect = Float(size.width / max(size.height, 1.0))
         let brightnessMul = Float(settings.brightnessMultiplier)
 
         // Resolve month & day/night blend
@@ -586,23 +591,15 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             whiteSqrRcp: 1.0 / max(params.whiteLevel * params.whiteLevel, 0.05)
         )
 
-        // Camera & Model matrices (matching PS3 `BACKGROUND.mnu FOVY` & `LINE1.mnu POS/ANG`)
-        // Clamp extreme FOVY (e.g. welcome_1 uses 158 deg wide-angle) to safe perspective range
-        let fovyRad = simd_clamp(params.fovyDegrees, 40.0, 125.0) * (.pi / 180.0)
-        let projMatrix = Self.makePerspectiveMatrix(fovyRadians: fovyRad, aspect: aspect, nearZ: 0.2, farZ: 60.0)
+        // Camera & Projection matrices (matching PS3 `BACKGROUND.mnu FOVY` for particles;
+        // `spline.elf` pre-transforms `oldpos` into clip space directly for `lines1.vpo`)
+        let fovyRad = simd_clamp(params.fovyDegrees, 45.0, 120.0) * (.pi / 180.0)
+        let effectiveAspect = max(aspect, 16.0 / 9.0)
+        let projMatrix = Self.makePerspectiveMatrix(fovyRadians: fovyRad, aspect: effectiveAspect, nearZ: 0.1, farZ: 100.0)
         let viewMatrix = matrix_identity_float4x4
         let viewProj = projMatrix * viewMatrix
 
-        let rotAngle = params.angRotDegrees * (.pi / 180.0) * 0.35
-        let rotAxis = simd_length(params.angAxis) > 1e-4 ? simd_normalize(params.angAxis) : SIMD3<Float>(-1, 0, 0)
-        let rotMat = simd_matrix4x4(simd_quatf(angle: rotAngle, axis: rotAxis))
-        let transMat = Self.makeTranslationMatrix(SIMD3<Float>(0.0, params.pos.y * 0.42, params.pos.z))
-        let modelMatrix = transMat * rotMat
-
         var waveUniforms = MetalWaveUniforms(
-            viewProjMatrix: viewProj,
-            modelMatrix: modelMatrix,
-            eyeWorld: SIMD4<Float>(0, 0, 0, 1),
             hgradLeft: SIMD4<Float>(params.bgColor3, 1.0),
             hgradRight: SIMD4<Float>(params.bgColor4, 1.0),
             spacing: params.spacing,
@@ -612,7 +609,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             fresnel: params.fresnel * brightnessMul,
             falloff: params.falloff,
             lineShader: Int32(params.lineShader),
-            time: core.accumulatedTime
+            radianceGain: 2.45
         )
 
         // ====================================================================
@@ -636,16 +633,14 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-            // 1B. B-Spline FFD Velvet/Watery Silk Waves (Additive HDR energy accumulation)
+            // 1B. Exact PS3 `lines1.vpo` + `lines1.fpo` B-Spline FFD Silk Ribbon (Additive HDR accumulation)
             enc.setRenderPipelineState(core.wavePipeline)
-            enc.setCullMode(.none) // Ribbon folds are double-sided translucent caustic sheets!
+            enc.setCullMode(.none) // Double-sided translucent silk sheet so overlapping folds sum additively
             enc.setVertexBuffer(core.vertexBuffers[slot], offset: 0, index: 0)
             enc.setVertexBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 1)
             enc.setFragmentBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 0)
             enc.setFragmentTexture(core.stripesTex, index: 0)
             enc.setFragmentTexture(core.fresLutTex, index: 1)
-            enc.setFragmentTexture(core.fresLut1Tex, index: 2)
-            enc.setFragmentTexture(core.fresLut0Tex, index: 3)
             enc.setFragmentSamplerState(core.linearRepeatSampler, index: 0)
             enc.setFragmentSamplerState(core.linearClampSampler, index: 1)
             enc.drawIndexedPrimitives(

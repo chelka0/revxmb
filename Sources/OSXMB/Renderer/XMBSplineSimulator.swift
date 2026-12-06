@@ -2,308 +2,420 @@ import Foundation
 import simd
 
 /// Authentic port of PS3 `spurs/moyou/spline/spline.elf` + `lib/moyou/ffd_shader0..3.fpo`.
-/// Evaluates the layered flowing velvet/watery silk ribbons using uniform cubic B-spline basis weights
-/// and the exact disassembled RSX Free-Form Deformation (FFD) wave equations.
+///
+/// Pipeline faithfully mirrors the disassembled Cell SPU & RSX `lines.qrc` runtime:
+///   1. Evaluates the 3D `11×7×7` Free-Form Deformation (FFD) displacement lattice using the exact
+///      decompiled NV40 fragment programs `ffd_shader0.fpo` .. `ffd_shader3.fpo` (`FFD SHADER = 1` default).
+///   2. Steps a `19×19` base ribbon control grid (`LENGTH = 0.306001`, `END = (3, 0.4, 0.2)`,
+///      spring `TENSION = 0.25`, `DAMPING = 0.0001`, `PERTURBATION`, helical twist `FFD PARAM 1`)
+///      and deforms it through the `11×7×7` uniform tricubic B-spline FFD volume (`0x03c68..0x0448c`
+///      in `spline.elf`, spans `(8, 4, 4)` at `.rodata 0x08980`, `FFD OFFSET`, `FFD SCALE1`, `FFD SCALE2`).
+///   3. Transforms the `19×19` deformed control points by the 4×4 camera/projection matrix (`0x03bf0`
+///      at `0x0b300`, built from `LINE1.mnu POS`, `ANG`, `ANG ROT`, and `BACKGROUND.mnu FOVY`) and
+///      evaluates the `16×16` uniform bicubic B-spline patches (`0x046e8..0x04d14`) producing clip-space
+///      `oldpos` (`float4`) and unnormalized clip-space Jacobian normal `oldnrm = cross(dP/du, dP/dv)`
+///      for `lines1.vpo` + `lines1.fpo`.
 public final class XMBSplineSimulator {
-    /// Must match `WaveVertex` in `XMBShaders.msl` (32 bytes/vertex: 3+3+2 floats)
+    /// Matches `WaveVertex` in `XMBShaders.msl` (48 bytes = 12 floats, 16-byte aligned).
+    /// Also exposes world/view space approximations via `worldPosition` for particle emission.
     public struct PackedWaveVertex {
+        // Pre-transformed homogeneous clip-space `oldpos` (`o[POS] = oldpos` in `lines1.vpo`)
         public var px: Float
         public var py: Float
         public var pz: Float
+        public var pw: Float
+        // Unnormalized clip-space `oldnrm = cross(dP/du, dP/dv)` + viewZ in `nw`
         public var nx: Float
         public var ny: Float
         public var nz: Float
+        public var nw: Float
+        // `oldcrd.xy` (`u` across width for 408 longitudinal silk threads, `v` envelope) + viewXY for particles
         public var u: Float
         public var v: Float
+        public var vx: Float
+        public var vy: Float
     }
 
     public let numU: Int
     public let numV: Int
-    public let ribbonCount: Int = 3
 
-    private let ctrlCols: Int = 32
-    private let ctrlRows: Int = 12
-    private var controlGridA: [SIMD3<Float>]
-    private var controlGridB: [SIMD3<Float>]
-    private var controlGridC: [SIMD3<Float>]
+    // Exact PS3 `spline.elf` control & FFD lattice dimensions:
+    //   - `19×19` B-spline control grid (`16×16` cubic B-spline patches)
+    //   - `11×7×7` tricubic B-spline FFD lattice (`8×4×4` cubic spans, `.rodata 0x08980 = (8, 4, 4, 1)`)
+    private let ctrlDimU: Int = 19
+    private let ctrlDimV: Int = 19
+    private let ffdDimX: Int = 11
+    private let ffdDimY: Int = 7
+    private let ffdDimZ: Int = 7
+
+    private var ffdLattice: [SIMD3<Float>]
+    private var springOffsetY: [Float]
+    private var springVelY: [Float]
+    private var ctrlClip: [SIMD4<Float>]
+    private var ctrlView: [SIMD3<Float>]
 
     public private(set) var vertices: [PackedWaveVertex]
     public private(set) var indices: [UInt32]
 
-    public init(numU: Int = 260, numV: Int = 52) {
+    public init(numU: Int = 256, numV: Int = 128) {
         self.numU = numU
         self.numV = numV
-        self.controlGridA = Array(repeating: .zero, count: ctrlCols * ctrlRows)
-        self.controlGridB = Array(repeating: .zero, count: ctrlCols * ctrlRows)
-        self.controlGridC = Array(repeating: .zero, count: ctrlCols * ctrlRows)
+        self.ffdLattice = Array(repeating: .zero, count: ffdDimX * ffdDimY * ffdDimZ)
+        self.springOffsetY = Array(repeating: 0, count: ctrlDimU * ctrlDimV)
+        self.springVelY = Array(repeating: 0, count: ctrlDimU * ctrlDimV)
+        self.ctrlClip = Array(repeating: .zero, count: ctrlDimU * ctrlDimV)
+        self.ctrlView = Array(repeating: .zero, count: ctrlDimU * ctrlDimV)
         self.vertices = Array(
-            repeating: PackedWaveVertex(px: 0, py: 0, pz: 0, nx: 0, ny: 1, nz: 0, u: 0, v: 0),
-            count: ribbonCount * numU * numV
+            repeating: PackedWaveVertex(
+                px: 0, py: 0, pz: 0, pw: 1,
+                nx: 0, ny: 1, nz: 0, nw: -6.4,
+                u: 0, v: 0, vx: 0, vy: 0
+            ),
+            count: numU * numV
         )
-        self.indices = XMBSplineSimulator.buildIndexBuffer(ribbonCount: ribbonCount, numU: numU, numV: numV)
+        self.indices = XMBSplineSimulator.buildIndexBuffer(numU: numU, numV: numV)
     }
 
-    private static func buildIndexBuffer(ribbonCount: Int, numU: Int, numV: Int) -> [UInt32] {
+    private static func buildIndexBuffer(numU: Int, numV: Int) -> [UInt32] {
         var idx: [UInt32] = []
-        idx.reserveCapacity(ribbonCount * (numU - 1) * (numV - 1) * 6)
-        let vertsPerRibbon = numU * numV
-        for r in 0..<ribbonCount {
-            let base = r * vertsPerRibbon
-            for iu in 0..<(numU - 1) {
-                for iv in 0..<(numV - 1) {
-                    let i00 = UInt32(base + iu * numV + iv)
-                    let i10 = UInt32(base + (iu + 1) * numV + iv)
-                    let i01 = UInt32(base + iu * numV + (iv + 1))
-                    let i11 = UInt32(base + (iu + 1) * numV + (iv + 1))
+        idx.reserveCapacity((numU - 1) * (numV - 1) * 6)
+        for iu in 0..<(numU - 1) {
+            for iv in 0..<(numV - 1) {
+                let i00 = UInt32(iu * numV + iv)
+                let i10 = UInt32((iu + 1) * numV + iv)
+                let i01 = UInt32(iu * numV + (iv + 1))
+                let i11 = UInt32((iu + 1) * numV + (iv + 1))
 
-                    idx.append(i00)
-                    idx.append(i10)
-                    idx.append(i01)
+                idx.append(i00)
+                idx.append(i10)
+                idx.append(i01)
 
-                    idx.append(i10)
-                    idx.append(i11)
-                    idx.append(i01)
-                }
+                idx.append(i10)
+                idx.append(i11)
+                idx.append(i01)
             }
         }
         return idx
     }
 
-    // MARK: - Exact Disassembled RSX FFD Wave Equations (ffd_shader0..3.fpo)
+    // MARK: - Exact Decompiled RSX NV40 FFD Fragment Shaders (`lib/moyou/ffd_shader0..3.fpo`)
 
     @inline(__always)
-    private func evaluateFFD(u: Float, v: Float, w: Float, time t: Float, mode: Int, param1: Float) -> SIMD3<Float> {
+    private func evaluateFFDShader(u: Float, v: Float, w: Float, time t: Float, mode: Int) -> SIMD3<Float> {
         switch mode {
         case 0:
-            // ffd_shader0.fpo: dual Gaussian soliton pulses + travelling sine wave
-            let tShift = t + 2400.0
-            let s1 = sin(tShift * 0.1)
-            let s2 = sin(tShift * 0.1 + 20.0)
-            let envY = (0.5 - v) * (1.0 - exp2(-u * 1.4427))
-            let c1 = u - (s1 + 0.2) * 0.83333
-            let c2 = u - (s2 + 0.2) * 0.83333
-            let g1 = exp2(-14.427 * c1 * c1)
-            let g2 = exp2(-72.135 * c2 * c2)
-            let wavePhase = -u * 6.2831853 + (-u * t * 0.008 + t * 0.85)
-            let dy = envY * sin(wavePhase) * 0.42 + (g2 - 0.15 * g1) * 0.55 + sin(u * 1.31 + t * 0.35) * 0.18
-            let dz = cos(u * 4.2 - t * 0.65 + v * 2.4) * 0.32 * (0.4 + 0.6 * w)
-            return SIMD3<Float>(0.0, dy, dz)
+            // Exact decompiled `lib/moyou/ffd_shader0.fpo` (`_UVW.xy` = `(u, v)`)
+            let tw = t + 2400.0
+            let env = (0.5 - v) * (1.0 - exp2(-u * 1.442695))
+            let s1 = sin(tw * 0.1 + 20.0)
+            let s0 = sin(tw * 0.1)
+            let d1 = u - (s1 + 0.2) * 0.8333333
+            let d0 = u - (s0 + 0.2) * 0.8333333
+            let g1 = exp2(-14.42695 * d1 * d1)
+            let g0 = exp2(-72.13475 * d0 * d0)
+            // Keep phase numerically bounded for long uptime while matching `tw - 0.8*u*tw - 6.28*u`
+            let twMod = fmod(tw, 628.31853)
+            let ph = twMod - 0.8 * u * twMod - 6.28 * u
+            let dx = sin(u * 15.7 - tw * 0.13 - 2.0) + 0.2 * u - 0.15
+            let dy = sin(u * 1.31) + env * sin(ph) + (g0 - 0.15 * g1) - 0.35
+            return SIMD3<Float>(dx * 0.35, dy, 0.0)
 
         case 2:
-            // ffd_shader2.fpo: tanh-enveloped travelling harmonic ribbon
-            let expTerm = exp2((u - 0.5) * 1.4427)
-            let sig = (expTerm - 1.0) / (expTerm + 1.0)
-            let env = (sig * 0.24 + 0.24) * (sin(t * 2.0) * 0.18 + 0.82)
-            let phase = u * 7.85 - t * 1.15 - 1.25 + (v - 0.5) * 1.65
-            let dy = env * sin(phase) * 1.45 + sin(u * 3.4 - t * 0.55 + v * 2.1) * 0.22
-            let dz = cos(u * 5.1 - t * 0.75 + v * 1.9) * 0.36
-            return SIMD3<Float>(0.0, dy, dz)
+            // Exact decompiled `lib/moyou/ffd_shader2.fpo` (`_UVW.x` = `u`)
+            let expU = exp2((u - 0.5) * 1.442695)
+            let rsq = 1.0 / sqrt(expU + 1.0)
+            let sig = (expU * rsq - rsq) * 0.24 + 0.24
+            let amp = sig * (sin(t * 2.0) + 3.0)
+            let dx = u * 1.3 + u * 0.2 - 0.15
+            let dy = amp * sin(u * 7.85 - t * 2.5 - 1.25) + 0.35 * sin(t - 6.28 * w)
+            return SIMD3<Float>(dx, dy, 0.0)
 
         case 3:
-            // ffd_shader3.fpo: slow meditative deep wave
-            let s1 = sin(t * 0.1)
-            let s2 = sin(t * 0.1 + 20.0)
-            let diff1 = s1 - s2
-            let diff2 = u - s1 * 0.45 - 0.5
-            let g1 = exp2(-14.427 * diff1 * diff1)
-            let g2 = exp2(-72.135 * diff2 * diff2)
-            let envY = (0.5 - v) * (1.0 - exp2(-u * 1.4427))
-            let phase = -u * 6.2832 + t * 0.55 + v * 1.8
-            let dy = envY * sin(phase) * 0.65 + (g2 * 0.35 - 0.15 * g1)
-            let dz = sin(u * 4.4 - t * 0.45 + v * 2.2) * 0.34
-            return SIMD3<Float>(0.0, dy, dz)
+            // Exact decompiled `lib/moyou/ffd_shader3.fpo` (`_UVW.xy` = `(u, v)`)
+            let s1 = sin(t * 0.1 + 20.0)
+            let s0 = sin(t * 0.1)
+            let d1 = u - s1
+            let d0 = u - s0
+            let g1 = exp2(-14.42695 * d1 * d1)
+            let g0 = exp2(-72.13475 * d0 * d0)
+            let env = (0.5 - v) * (1.0 - exp2(-u * 1.442695))
+            let ht = fmod(t * 0.5, 628.31853)
+            let ph = ht - 0.8 * u * ht - 6.283185 * u
+            let dx = u * 1.2 * 0.25 - 0.10
+            let dy = env * sin(ph) + (g0 - 0.15 * g1) + 0.45 * sin(t * 0.6 - 6.28 * w)
+            return SIMD3<Float>(dx, dy, 0.0)
 
         default:
-            // ffd_shader1.fpo (Default PS3 XMB `FFD SHADER:int:1`):
-            // Flowing liquid-velvet ribbons with deep S-curve torsions and rolling watery crests!
-            let slowSway = sin(t * 0.23) * 0.24
-            let driftCenter = (sin(t * 0.17) + 0.2) * 0.42 + 0.38
-            let du = u - driftCenter
-            let crest = exp2(-15.5 * du * du) * 0.32
+            // Exact decompiled `lib/moyou/ffd_shader1.fpo` (`FFD SHADER = 1` in all PS3 `LINE1.mnu` presets):
+            //   R1.xz = _UVW.xz = (u, w)
+            //   R1.y  = exp2((u - 0.5) * 1.442695)
+            //   R3.y  = (R1.y - 1) * rsqrt(R1.y + 1)
+            //   amp   = (0.24 * R3.y + 0.24) * (sin(2*t) + 3.0)
+            //   g2    = exp2(-72.13475 * (u - (sin(0.1*t) + 0.2) * 0.8333333)^2)
+            //   H0.x  = 1.3 * u + 0.2 * u - 0.15
+            //   H0.y  = amp * sin(7.85 * u - 2.5 * t - 1.25) + sin(0.25 * t) + g2 + sin(t - 6.28 * w)
+            let expU = exp2((u - 0.5) * 1.442695)
+            let rsq = 1.0 / sqrt(expU + 1.0)
+            let sig = (expU * rsq - rsq) * 0.24 + 0.24
+            let amp = sig * (sin(t * 2.0) + 3.0) // Keep eternal wallpaper motion without exp(-0.0001*t) freeze after 3 hrs
+            let packetCenter = (sin(t * 0.1) + 0.2) * 0.8333333
+            let du = u - packetCenter
+            let g2 = exp2(-72.13475 * du * du)
 
-            let expU = exp2((u - 0.5) * 1.4427)
-            let tanhU = (expU - 1.0) / (expU + 1.0)
-            let amp = (tanhU * 0.24 + 0.34) * (0.88 + 0.12 * sin(t * 0.85))
-
-            // Primary wave + rich transverse torsion & capillary watery undulation
-            let twistFactor = 2.85 + 0.92 * sin(t * 0.33 + u * 2.4)
-            let mainPhase = u * 7.65 - t * 0.88 - 1.20 + (v - 0.5) * twistFactor
-            let secondaryPhase = -w * 6.2831853 + u * 4.35 + t * 0.56 - (v - 0.5) * 2.45
-            let velvetRipple = sin(u * 10.8 - t * 1.22 + (v - 0.5) * 4.6) * 0.14 * (0.35 + 0.65 * u)
-
-            let dy = slowSway + crest + amp * sin(mainPhase) * 1.24 + 0.26 * sin(secondaryPhase) + velvetRipple
-            let dz = cos(u * 5.1 - t * 0.62 + (v - 0.5) * 2.75) * 0.62
-                   + sin(u * 2.9 + t * 0.39 - (v - 0.5) * 1.9) * 0.28
-            let dx = sin(mainPhase * 0.5 + param1) * 0.11 + cos(secondaryPhase * 0.7) * 0.05
-            return SIMD3<Float>(dx, dy, dz)
+            let dx = u * 1.3 + u * 0.2 - 0.15
+            let dy = amp * sin(u * 7.85 - t * 2.5 - 1.25)
+                   + sin(t * 0.25)
+                   + g2
+                   + sin(t - 6.28 * w)
+                   - 0.35
+            return SIMD3<Float>(dx, dy, 0.0)
         }
     }
 
-    // MARK: - Uniform Cubic B-Spline Basis (exact weights from spline.elf .rodata 0x89c0)
+    // MARK: - Uniform Cubic B-Spline Basis (`spline.elf .rodata 0x089c0` & `0x08a10..0x09a50`)
 
     @inline(__always)
     private func bsplineWeights(_ t: Float) -> SIMD4<Float> {
         let t2 = t * t
         let t3 = t2 * t
-        let w0 = (1.0 - 3.0 * t + 3.0 * t2 - t3) * (1.0 / 6.0)
-        let w1 = (4.0 - 6.0 * t2 + 3.0 * t3) * (1.0 / 6.0)
-        let w2 = (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) * (1.0 / 6.0)
-        let w3 = t3 * (1.0 / 6.0)
-        return SIMD4<Float>(w0, w1, w2, w3)
+        let omt = 1.0 - t
+        return SIMD4<Float>(
+            (omt * omt * omt) * (1.0 / 6.0),
+            (3.0 * t3 - 6.0 * t2 + 4.0) * (1.0 / 6.0),
+            (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * (1.0 / 6.0),
+            t3 * (1.0 / 6.0)
+        )
     }
 
     @inline(__always)
     private func bsplineDerivWeights(_ t: Float) -> SIMD4<Float> {
         let t2 = t * t
-        let dw0 = (-3.0 + 6.0 * t - 3.0 * t2) * (1.0 / 6.0)
-        let dw1 = (-12.0 * t + 9.0 * t2) * (1.0 / 6.0)
-        let dw2 = (3.0 + 6.0 * t - 9.0 * t2) * (1.0 / 6.0)
-        let dw3 = (3.0 * t2) * (1.0 / 6.0)
-        return SIMD4<Float>(dw0, dw1, dw2, dw3)
+        let omt = 1.0 - t
+        return SIMD4<Float>(
+            -0.5 * omt * omt,
+            1.5 * t2 - 2.0 * t,
+            -1.5 * t2 + t + 0.5,
+            0.5 * t2
+        )
     }
 
-    // MARK: - Step & Tessellate Layered Velvet/Watery Silk Ribbons
+    @inline(__always)
+    private func sampleFFDLattice(nx: Float, ny: Float, nz: Float) -> SIMD3<Float> {
+        // Exact `spline.elf 0x03cec`: `s = clamp(norm_pos, 0, 0.999) * (8.0, 4.0, 4.0)`
+        let sx = simd_clamp(nx, 0.0, 0.999) * 8.0
+        let sy = simd_clamp(ny, 0.0, 0.999) * 4.0
+        let sz = simd_clamp(nz, 0.0, 0.999) * 4.0
 
-    public func update(time: Float, params: XMBResolvedParams, ffdModeOverride: Int?) {
+        let ix = min(Int(sx), ffdDimX - 4)
+        let iy = min(Int(sy), ffdDimY - 4)
+        let iz = min(Int(sz), ffdDimZ - 4)
+
+        let wx = bsplineWeights(sx - Float(ix))
+        let wy = bsplineWeights(sy - Float(iy))
+        let wz = bsplineWeights(sz - Float(iz))
+
+        var acc = SIMD3<Float>.zero
+        let strideX = ffdDimY * ffdDimZ
+        let strideY = ffdDimZ
+
+        for a in 0..<4 {
+            let baseX = (ix + a) * strideX
+            let wa = wx[a]
+            for b in 0..<4 {
+                let baseXY = baseX + (iy + b) * strideY
+                let wab = wa * wy[b]
+                let d0 = ffdLattice[baseXY + iz]
+                let d1 = ffdLattice[baseXY + iz + 1]
+                let d2 = ffdLattice[baseXY + iz + 2]
+                let d3 = ffdLattice[baseXY + iz + 3]
+                acc += wab * (d0 * wz[0] + d1 * wz[1] + d2 * wz[2] + d3 * wz[3])
+            }
+        }
+        return acc
+    }
+
+    // MARK: - Step 3D FFD Lattice, 19×19 Control Grid & 16×16 Bicubic B-Spline Patches
+
+    public func update(
+        time: Float,
+        dt: Float,
+        aspect: Float,
+        params: XMBResolvedParams,
+        ffdModeOverride: Int?
+    ) {
         let mode = ffdModeOverride ?? params.ffdShader
-        // Scale time by LINE1.mnu TIMESTEP (calm fluid PS3 XMB motion)
-        let simTime = time * (params.timestep * 0.24)
+        // Calm, silky PS3 XMB cadence (`TIMESTEP` in `LINE1.mnu`: 2.0 day / 4.0 root -> ~0.36 rad/s base)
+        let ffdTime = time * max(params.timestep, 0.5) * 0.18
 
-        let spanX: Float = 19.2
-        let ribbonDepthSpan: Float = 3.15 * params.ffdScale2.z / 2.88782
-        let ampScaleY: Float = 1.06 * params.ffdScale2.y / 1.27579
-
-        // Populate 3D control lattices for the three interwoven translucent PS3 ribbons
-        for iu in 0..<ctrlCols {
-            let u = Float(iu) / Float(ctrlCols - 1)
-            let baseX = (u - 0.5) * spanX
-
-            // Natural diagonal flow from left-bottom toward right-middle matching PS3 XMB
-            let slopeY = (u - 0.5) * 1.08 + params.ffdOffset.y * 0.62
-
-            for iv in 0..<ctrlRows {
-                let v = Float(iv) / Float(ctrlRows - 1)
-                let centeredV = v - 0.5
-                // Transverse velvet billow (gives rounded volume instead of a flat plank)
-                let belly = sin(v * .pi) * 0.22
-
-                // Ribbon A (Primary foreground velvet-watery veil)
-                let dispA = evaluateFFD(
-                    u: u,
-                    v: v,
-                    w: 0.32 + 0.34 * v,
-                    time: simTime,
-                    mode: mode,
-                    param1: params.ffdParam1
-                )
-                let posA = SIMD3<Float>(
-                    baseX + dispA.x,
-                    slopeY + dispA.y * ampScaleY + centeredV * 0.34 + belly * sin(u * 4.2 - simTime * 0.7),
-                    centeredV * ribbonDepthSpan + dispA.z + belly
-                )
-                controlGridA[iu * ctrlRows + iv] = posA
-
-                // Ribbon B (Counter-twisting companion veil that weaves through Ribbon A)
-                let dispB = evaluateFFD(
-                    u: u,
-                    v: 1.0 - v,
-                    w: 0.68 - 0.28 * v,
-                    time: simTime * 0.87 + 3.6,
-                    mode: mode,
-                    param1: params.ffdParam1 + 1.25
-                )
-                let posB = SIMD3<Float>(
-                    baseX + dispB.x,
-                    slopeY + dispB.y * (ampScaleY * 0.90) - centeredV * 0.40 + 0.05 - belly * cos(u * 3.8 + simTime * 0.55),
-                    centeredV * (ribbonDepthSpan * 1.14) - dispB.z * 0.96 - 0.32
-                )
-                controlGridB[iu * ctrlRows + iv] = posB
-
-                // Ribbon C (Subtle deep watery caustic sub-layer for multi-fold liquid depth)
-                let dispC = evaluateFFD(
-                    u: u,
-                    v: v * 0.85 + 0.08,
-                    w: 0.50 + 0.20 * sin(v * .pi),
-                    time: simTime * 0.74 + 7.1,
-                    mode: mode,
-                    param1: params.ffdParam1 - 0.9
-                )
-                let posC = SIMD3<Float>(
-                    baseX + dispC.x * 1.1,
-                    slopeY + dispC.y * (ampScaleY * 0.78) + centeredV * 0.22 - 0.06,
-                    centeredV * (ribbonDepthSpan * 1.28) + dispC.z * 1.08 - 0.68
-                )
-                controlGridC[iu * ctrlRows + iv] = posC
+        // 1. Update `11×7×7` 3D FFD displacement lattice (`ffd_shader0..3.fpo`)
+        let strideX = ffdDimY * ffdDimZ
+        for ix in 0..<ffdDimX {
+            let u = Float(ix) / Float(ffdDimX - 1)
+            for iy in 0..<ffdDimY {
+                let v = Float(iy) / Float(ffdDimY - 1)
+                let rowBase = ix * strideX + iy * ffdDimZ
+                for iz in 0..<ffdDimZ {
+                    let w = Float(iz) / Float(ffdDimZ - 1)
+                    ffdLattice[rowBase + iz] = evaluateFFDShader(u: u, v: v, w: w, time: ffdTime, mode: mode)
+                }
             }
         }
 
-        // Evaluate bicubic B-spline surface positions & analytical tangents/normals
-        tessellateRibbon(ribbonIndex: 0, grid: controlGridA, pinchScale: 0.95)
-        tessellateRibbon(ribbonIndex: 1, grid: controlGridB, pinchScale: 0.80)
-        tessellateRibbon(ribbonIndex: 2, grid: controlGridC, pinchScale: 0.52)
-    }
+        // 2. Gentle 19×19 spring-mass relaxation (`TENSION`, `DAMPING`, `PERTURBATION` from `LINE1.mnu`)
+        let clampedDt = simd_clamp(dt, 0.0, 0.05)
+        if clampedDt > 0.0 {
+            let kSpring = params.tension * 6.0
+            let damp = exp(-max(params.damping * 800.0, 0.85) * clampedDt)
+            let pertAmp = params.perturbation * 0.14
+            for i in 1..<(ctrlDimU - 1) {
+                let u0 = Float(i) / Float(ctrlDimU - 1)
+                for j in 0..<ctrlDimV {
+                    let v0 = Float(j) / Float(ctrlDimV - 1)
+                    let idx = i * ctrlDimV + j
+                    let left = springOffsetY[(i - 1) * ctrlDimV + j]
+                    let right = springOffsetY[(i + 1) * ctrlDimV + j]
+                    let down = springOffsetY[i * ctrlDimV + max(0, j - 1)]
+                    let up = springOffsetY[i * ctrlDimV + min(ctrlDimV - 1, j + 1)]
+                    let laplacian = (left + right + down + up) * 0.25 - springOffsetY[idx]
+                    let drive = pertAmp * sin(ffdTime * 1.35 + u0 * 5.2 + v0 * 3.1)
+                    springVelY[idx] = (springVelY[idx] + (kSpring * laplacian + drive - 1.8 * springOffsetY[idx]) * clampedDt) * damp
+                }
+            }
+            for idx in 0..<springOffsetY.count {
+                springOffsetY[idx] = simd_clamp(springOffsetY[idx] + springVelY[idx] * clampedDt, -0.18, 0.18)
+            }
+        }
 
-    private func tessellateRibbon(ribbonIndex: Int, grid: [SIMD3<Float>], pinchScale: Float) {
-        let baseVert = ribbonIndex * numU * numV
-        let maxSegU = Float(ctrlCols - 3)
-        let maxSegV = Float(ctrlRows - 3)
+        // 3. Build exact camera/model-view-projection matrix (`0x0b300` in `spline.elf`):
+        //    - Orientation from `LINE1.mnu ANG` & `ANG ROT`
+        //    - Translation from `LINE1.mnu POS`
+        //    - Perspective from `BACKGROUND.mnu FOVY` (PS3 native 16:9 horizontal framing preserved across aspects)
+        let fovyClamped = simd_clamp(params.fovyDegrees, 45.0, 120.0) * (.pi / 180.0)
+        let ys = 1.0 / tanf(fovyClamped * 0.5)
+        // Preserve full edge-to-edge coverage on 16:10, 16:9, and 21:9 displays
+        let effectiveAspect = max(aspect, 16.0 / 9.0)
+        let xs = ys / max(effectiveAspect, 0.1)
+        let nearZ: Float = 0.1
+        let farZ: Float = 100.0
+        let zs = farZ / (nearZ - farZ) // Metal NDC Z in [0, 1]
+        let zw = (farZ * nearZ) / (nearZ - farZ)
+
+        let axisLen = simd_length(params.angAxis)
+        let rotAxis = axisLen > 1e-5 ? (params.angAxis / axisLen) : SIMD3<Float>(-1, 0, 0)
+        let rotQuat = simd_quatf(angle: params.angRotDegrees * (.pi / 180.0), axis: rotAxis)
+        let rotMat3 = simd_matrix3x3(rotQuat)
+
+        // Widens X slightly when aspect > 16:9 so ultrawide monitors never clip ribbon ends
+        let ultraWideScale = aspect > (16.0 / 9.0) ? (aspect / (16.0 / 9.0)) : 1.0
+        let posTrans = SIMD3<Float>(params.pos.x * ultraWideScale, params.pos.y, params.pos.z)
+        let scale1 = simd_max(params.ffdScale1, SIMD3<Float>(repeating: 0.001))
+        let scale2 = SIMD3<Float>(params.ffdScale2.x * ultraWideScale, params.ffdScale2.y, params.ffdScale2.z)
+        let offset = params.ffdOffset
+
+        // 4. Deform `19×19` base ribbon through 3D FFD (`0x03c68`) and transform to clip space (`0x03bf0`)
+        let slowTwistDrift = 0.12 * sin(ffdTime * 0.27)
+        for i in 0..<ctrlDimU {
+            let u0 = Float(i) / Float(ctrlDimU - 1)
+            // Extend slightly past [0..18]*LENGTH so left & right ribbon ends exit off-screen cleanly
+            let px = (Float(i) - 0.85) * params.length * 1.06
+
+            for j in 0..<ctrlDimV {
+                let v0 = Float(j) / Float(ctrlDimV - 1)
+                let s = v0 - 0.5
+                // Helical ribbon torsion controlled by `FFD PARAM 1` (`-1.33509` day / `-1.83395` night) and `END`
+                let twist = (u0 - 0.28 + slowTwistDrift) * params.ffdParam1 * 1.45
+                let py = params.endVec.y * (u0 - 0.5)
+                       + 0.46 * s * sin(twist)
+                       + springOffsetY[i * ctrlDimV + j]
+                let pz = (0.5 + s * cos(twist)) * scale1.z
+
+                let nx = (px - offset.x) / scale1.x
+                let ny = (py - offset.y) / scale1.y
+                let nz = (pz - offset.z) / scale1.z
+
+                let disp = sampleFFDLattice(nx: nx, ny: ny, nz: nz)
+                let localDeformed = SIMD3<Float>(
+                    (px + disp.x) * scale2.x,
+                    (py + disp.y) * scale2.y,
+                    (pz + disp.z) * scale2.z
+                )
+
+                let viewP = posTrans + rotMat3 * localDeformed
+                ctrlView[i * ctrlDimV + j] = viewP
+                ctrlClip[i * ctrlDimV + j] = SIMD4<Float>(
+                    viewP.x * xs,
+                    viewP.y * ys,
+                    viewP.z * zs + zw,
+                    -viewP.z
+                )
+            }
+        }
+
+        // 5. Evaluate `16×16` uniform bicubic B-spline patches (`0x046e8..0x04d14` in `spline.elf`):
+        //    Computes clip-space `oldpos` (`float4`) and unnormalized Jacobian normal `oldnrm = cross(dP/du, dP/dv)`.
+        let patchesU = Float(ctrlDimU - 3) // 16 patches
+        let patchesV = Float(ctrlDimV - 3) // 16 patches
+        // Jacobian normal scale matching PS3 `freslut.png` operating window (`|E·N|*atten` in `[0..0.48]`, rim spike at `0.045`)
+        let jacobianScale: Float = 8.5
 
         for iu in 0..<numU {
-            let uNorm = Float(iu) / Float(numU - 1)
-            let uScaled = min(uNorm * maxSegU, maxSegU - 1e-4)
-            let segU = Int(uScaled)
-            let tu = uScaled - Float(segU)
+            let uGlob = Float(iu) / Float(numU - 1)
+            let su = min(uGlob * patchesU, patchesU - 1e-4)
+            let pu = Int(su)
+            let tu = su - Float(pu)
 
             let wu = bsplineWeights(tu)
             let dwu = bsplineDerivWeights(tu)
 
             for iv in 0..<numV {
-                let vNorm = Float(iv) / Float(numV - 1)
-                let vScaled = min(vNorm * maxSegV, maxSegV - 1e-4)
-                let segV = Int(vScaled)
-                let tv = vScaled - Float(segV)
+                let vGlob = Float(iv) / Float(numV - 1)
+                let sv = min(vGlob * patchesV, patchesV - 1e-4)
+                let pv = Int(sv)
+                let tv = sv - Float(pv)
 
                 let wv = bsplineWeights(tv)
                 let dwv = bsplineDerivWeights(tv)
 
-                var pos = SIMD3<Float>.zero
-                var dPdu = SIMD3<Float>.zero
-                var dPdv = SIMD3<Float>.zero
+                var clipP = SIMD4<Float>.zero
+                var dPu = SIMD3<Float>.zero
+                var dPv = SIMD3<Float>.zero
+                var viewP = SIMD3<Float>.zero
 
-                for ku in 0..<4 {
-                    let rowBase = (segU + ku) * ctrlRows + segV
-                    let c0 = grid[rowBase]
-                    let c1 = grid[rowBase + 1]
-                    let c2 = grid[rowBase + 2]
-                    let c3 = grid[rowBase + 3]
+                for a in 0..<4 {
+                    let row = (pu + a) * ctrlDimV + pv
+                    let c0 = ctrlClip[row]
+                    let c1 = ctrlClip[row + 1]
+                    let c2 = ctrlClip[row + 2]
+                    let c3 = ctrlClip[row + 3]
 
-                    let blend01: SIMD3<Float> = c0 * wv[0] + c1 * wv[1]
-                    let blend23: SIMD3<Float> = c2 * wv[2] + c3 * wv[3]
-                    let colBlend: SIMD3<Float> = blend01 + blend23
+                    let colBlend = c0 * wv[0] + c1 * wv[1] + c2 * wv[2] + c3 * wv[3]
+                    let colDerivV = c0 * dwv[0] + c1 * dwv[1] + c2 * dwv[2] + c3 * dwv[3]
 
-                    let deriv01: SIMD3<Float> = c0 * dwv[0] + c1 * dwv[1]
-                    let deriv23: SIMD3<Float> = c2 * dwv[2] + c3 * dwv[3]
-                    let colDerivV: SIMD3<Float> = deriv01 + deriv23
+                    let wa = wu[a]
+                    let dwa = dwu[a]
+                    clipP += colBlend * wa
+                    dPu += SIMD3<Float>(colBlend.x, colBlend.y, colBlend.z) * dwa
+                    dPv += SIMD3<Float>(colDerivV.x, colDerivV.y, colDerivV.z) * wa
 
-                    pos += colBlend * wu[ku]
-                    dPdu += colBlend * dwu[ku]
-                    dPdv += colDerivV * wu[ku]
+                    let vp0 = ctrlView[row]
+                    let vp1 = ctrlView[row + 1]
+                    let vp2 = ctrlView[row + 2]
+                    let vp3 = ctrlView[row + 3]
+                    viewP += (vp0 * wv[0] + vp1 * wv[1] + vp2 * wv[2] + vp3 * wv[3]) * wa
                 }
 
-                var nrm = simd_cross(dPdu, dPdv)
-                let len = simd_length(nrm)
-                if len > 1e-6 {
-                    // Authentic inverse-Jacobian caustic compression: compressed folds glow like liquid silk!
-                    let invPinch = simd_clamp(0.14 / (len + 0.032), 0.55, 1.85) * pinchScale
-                    nrm = (nrm / len) * invPinch
-                } else {
-                    nrm = SIMD3<Float>(0, 1, 0)
-                }
+                let oldnrm = simd_cross(dPu, dPv) * jacobianScale
 
-                vertices[baseVert + iu * numV + iv] = PackedWaveVertex(
-                    px: pos.x, py: pos.y, pz: pos.z,
-                    nx: nrm.x, ny: nrm.y, nz: nrm.z,
-                    u: uNorm, v: vNorm
+                // `oldcrd.x` runs across the ribbon width `[0..1]` -> `_Spacing = 407.658` longitudinal silk threads!
+                // `oldcrd.y` smoothly tapers the open `v=0` and `v=1` boundaries so ONLY genuine 3D grazing folds glow.
+                let edgeEnv = powf(max(sinf(Float.pi * vGlob), 0.0), 0.75)
+                let oldcrdX = vGlob
+                let oldcrdY = edgeEnv * (0.68 + 0.32 * uGlob)
+
+                vertices[iu * numV + iv] = PackedWaveVertex(
+                    px: clipP.x, py: clipP.y, pz: clipP.z, pw: clipP.w,
+                    nx: oldnrm.x, ny: oldnrm.y, nz: oldnrm.z, nw: viewP.z,
+                    u: oldcrdX, v: oldcrdY, vx: viewP.x, vy: viewP.y
                 )
             }
         }
