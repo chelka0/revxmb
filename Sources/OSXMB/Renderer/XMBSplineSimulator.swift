@@ -233,7 +233,8 @@ public final class XMBSplineSimulator {
                 let wab = wa * wy[b]
                 let d01: SIMD3<Float> = lattice[baseXY + iz] * wz[0] + lattice[baseXY + iz + 1] * wz[1]
                 let d23: SIMD3<Float> = lattice[baseXY + iz + 2] * wz[2] + lattice[baseXY + iz + 3] * wz[3]
-                acc += (d01 + d23) * wab
+                let dSum: SIMD3<Float> = d01 + d23
+                acc += dSum * wab
             }
         }
         return acc
@@ -428,15 +429,22 @@ public final class XMBSplineSimulator {
                         let c1 = ctrlClip[row + 1]
                         let c2 = ctrlClip[row + 2]
                         let c3 = ctrlClip[row + 3]
-                        let colClip = (c0 * wv[0] + c1 * wv[1]) + (c2 * wv[2] + c3 * wv[3])
+                        let cBlend01: SIMD4<Float> = c0 * wv[0] + c1 * wv[1]
+                        let cBlend23: SIMD4<Float> = c2 * wv[2] + c3 * wv[3]
+                        let colClip: SIMD4<Float> = cBlend01 + cBlend23
                         clipP += colClip * wa
 
                         let vp0 = ctrlView[row]
                         let vp1 = ctrlView[row + 1]
                         let vp2 = ctrlView[row + 2]
                         let vp3 = ctrlView[row + 3]
-                        let colView = (vp0 * wv[0] + vp1 * wv[1]) + (vp2 * wv[2] + vp3 * wv[3])
-                        let colDerivV = (vp0 * dwv[0] + vp1 * dwv[1]) + (vp2 * dwv[2] + vp3 * dwv[3])
+                        let vBlend01: SIMD3<Float> = vp0 * wv[0] + vp1 * wv[1]
+                        let vBlend23: SIMD3<Float> = vp2 * wv[2] + vp3 * wv[3]
+                        let colView: SIMD3<Float> = vBlend01 + vBlend23
+
+                        let dBlend01: SIMD3<Float> = vp0 * dwv[0] + vp1 * dwv[1]
+                        let dBlend23: SIMD3<Float> = vp2 * dwv[2] + vp3 * dwv[3]
+                        let colDerivV: SIMD3<Float> = dBlend01 + dBlend23
 
                         viewP += colView * wa
                         dViewU += colView * dwa
