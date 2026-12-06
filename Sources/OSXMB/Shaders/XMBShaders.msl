@@ -349,13 +349,12 @@ fragment float4 wave_fragment(
     WaveVarying in [[stage_in]],
     constant WaveUniforms &u [[buffer(0)]],
     texture2d<float> stripesTex [[texture(0)]],
-    texture2d<float> fresLutTex [[texture(1)]],
+    texture2d<float> fresLut1Tex [[texture(1)]],
     sampler linearRepeat [[sampler(0)]],
     sampler linearClamp [[sampler(1)]]
 ) {
-    // Re-evaluate `E`, `N`, and `atten` per pixel from interpolated view-space `viewPos3` & `viewNrm3`
-    // using the exact `lines1.vpo` formulas — eliminates polygon faceting on 4K/5K Retina displays
-    // while keeping `TEX1.z = |E·N| * atten` locked to `freslut.png` (`R` spike at `0.045`, `G` bell at `0.50`)!
+    // Re-evaluate `E` and `N` per pixel from interpolated view-space `viewPos3` & `viewNrm3`
+    // so silhouette fold caustics stay velvety-smooth at 4K/5K Retina resolution with zero polygon faceting.
     float nrmLenSq = max(dot(in.viewNrm3, in.viewNrm3), 1e-12);
     float posLenSq = max(dot(in.viewPos3, in.viewPos3), 1e-8);
     float invNrmLen = rsqrt(nrmLenSq);
@@ -364,47 +363,34 @@ fragment float4 wave_fragment(
     float3 E = in.viewPos3 * invPosLen;
 
     float absEdotN = abs(dot(E, N));
+    float viewDist = posLenSq * invPosLen;
     float atten = (abs(dot(E, in.viewNrm3)) * invPosLen) * u.mipmapBias;
-    float4 tex1 = float4(
-        u.fresnel * atten,
-        u.brightness * atten,
-        absEdotN * atten,
-        in.tex1.w
-    );
 
-    // Exact instruction-by-instruction port of disassembled `lib/moyou/lines1.fpo` (0x000..0x140):
-    //   H0.x  = fract(TEX0.x * _Spacing)
-    //   R1.xy = _FresLUT.sample(linearClamp, float2(TEX1.z, 0.5)).rg
-    //   R0.x  = _Stripes(u_stripe)
-    //   H0.zw = R1.xy * TEX1.xy   -> (fres.r * _Fresnel * atten, fres.g * _Brightness * atten)
-    //   H0.w  = H0.w * R0.x + H0.z
-    //   wave_val = H0.w * TEX1.w
+    // Anti-aliased longitudinal 408-thread silk micro-fibers (`freslutstripes.png`, `_Spacing = 407.658`):
     float rawCoord = in.tex0.x * u.spacing;
     float fracStripe = fract(rawCoord);
     float uStripe = (u.thinness < 0.999)
         ? saturate((fracStripe - u.thinness) / max(1.0 - u.thinness, 1e-4))
         : fracStripe;
-
-    // Anti-aliased longitudinal silk threads (`freslutstripes.png`, 512x1):
-    // Sharp individual micro-fibers (`_Spacing = 407.658`) across open ribbon faces (`atten` high),
-    // smoothly pre-filtering to their 0.5 integral when compressed sub-pixel along grazing folds!
     float pxFreq = length(float2(dfdx(rawCoord), dfdy(rawCoord)));
     float mipFade = exp(-1.35 * pxFreq * pxFreq);
     float attenFade = saturate((atten - 0.03) / 0.36);
     float stripeLut = stripesTex.sample(linearRepeat, float2(uStripe, 0.5)).r;
-    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.85);
+    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.80);
 
-    // Sample authentic PS3 `freslut.png` (512x1):
-    //   - `R` (`fres.x`): razor-sharp caustic spike (`255` at texel `23/511 ≈ 0.045`) on grazing 3D folds!
-    //   - `G` (`fres.y`): translucent silk body bell (`255` at texel `256/511 ≈ 0.50`)!
-    float2 fres = fresLutTex.sample(linearClamp, float2(clamp(tex1.z, 0.0, 1.0), 0.5)).rg;
+    // Sample authentic PS3 `SHADER = 1` LUT (`freslut1.png`, 512x1):
+    //   - `B` (`fl.b`): smooth monotonic grazing rim (`1.0 -> 0.0`), keeping front-facing interior areas
+    //                   dark & translucent (unlike `freslut.png`'s `G` bell at `0.50`)!
+    //   - `R` (`fl.r`): soft gossamer caustic peak (`250/255` at `x = 28/511 ≈ 0.055`, `ndote_abs ≈ 0.07`)!
+    float4 fl = fresLut1Tex.sample(linearClamp, float2(saturate(absEdotN * 0.80), 0.5));
 
-    // Grazing-angle Fresnel boost along silhouette folds (`LinesEdge.fpo` silk sheen)
-    float edgeSheen = pow(1.0 - absEdotN, 5.0) * saturate(atten * 5.0) * (0.28 * u.fresnel);
+    float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55);
+    float vEdge = saturate(in.tex1.w);
+    float body = 0.024 * pow(1.0 - absEdotN, 1.15) * mix(0.84, 1.16, stripe);
+    float rim = u.fresnel * pow(fl.b, 1.35) * 0.42;
+    float caustic = u.brightness * fl.r * 0.18;
 
-    float rimTerm = fres.x * tex1.x + edgeSheen;  // Caustic fold highlight
-    float bodyTerm = fres.y * tex1.y * stripe;    // Translucent 408-thread silk body
-    float waveVal = (bodyTerm + rimTerm) * saturate(tex1.w) * u.radianceGain;
+    float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
 
     // Exact `LinesController.vpo` + `LinesControllerQuin.fpo` horizontal tint (`abs(hgradcol) * wave_val`):
     float3 hgradCol = abs(mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenX));

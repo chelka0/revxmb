@@ -609,7 +609,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             fresnel: params.fresnel * brightnessMul,
             falloff: params.falloff,
             lineShader: Int32(params.lineShader),
-            radianceGain: 1.55
+            radianceGain: 1.05
         )
 
         // ====================================================================
@@ -640,7 +640,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             enc.setVertexBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 1)
             enc.setFragmentBytes(&waveUniforms, length: MemoryLayout<MetalWaveUniforms>.stride, index: 0)
             enc.setFragmentTexture(core.stripesTex, index: 0)
-            enc.setFragmentTexture(core.fresLutTex, index: 1)
+            enc.setFragmentTexture(core.fresLut1Tex, index: 1)
             enc.setFragmentSamplerState(core.linearRepeatSampler, index: 0)
             enc.setFragmentSamplerState(core.linearClampSampler, index: 1)
             enc.drawIndexedPrimitives(
