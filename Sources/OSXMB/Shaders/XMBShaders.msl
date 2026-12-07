@@ -426,20 +426,20 @@ fragment float4 wave_fragment(
     float causticAA = 1.0 / (1.0 + aaWidth * 3.4);
 
     // High-Contrast PS3 Thick Liquid-Glass / Satin Clearcoat Gloss (`image-2..9.png`):
-    // 1) Deep hollow dark-glass interiors (`body = 0.0020`) juxtaposed with thicker dielectric glass Fresnel (`^3.6`)
-    //    so wave walls and fold crests look lush, thick, and rounded!
+    // 1) Deep hollow dark-glass interiors (`body = 0.0016`) juxtaposed with lush dielectric glass Fresnel (`^3.7`)
+    //    and intense liquid-mercury / polished blown-glass clearcoat reflections!
     float oneMinusCos = saturate(1.0 - smoothAbsEdotN);
     float oneMinusCos2 = oneMinusCos * oneMinusCos;
-    float glassFresnel = 0.010 + 0.990 * pow(oneMinusCos, 3.6);
+    float glassFresnel = 0.010 + 0.990 * pow(oneMinusCos, 3.7);
 
     // 2) View-space tubular studio softbox reflection (`R = reflect(E, N)`) + silky broad fold sheen:
-    //    Slightly softer Gaussian exponents (`14..22`) create thicker, silkier pearlescent reflection bands!
+    //    Boosted clearcoat reflection bands glide along the curved glass cylinder like liquid silk!
     float3 V = -E;
     float3 R = reflect(E, N);
-    float envHorizon = exp2(-15.0 * (R.y - 0.05) * (R.y - 0.05)) * saturate(0.62 + 0.38 * R.x);
-    float envUpperRibbon = exp2(-22.0 * (R.y - 0.33) * (R.y - 0.33));
-    float envLowerRim = exp2(-19.0 * (R.y + 0.29) * (R.y + 0.29)) * 0.76;
-    float clearcoatEnv = (envHorizon * 0.20 + envUpperRibbon * 0.15 + envLowerRim * 0.12) * (0.16 + 0.84 * glassFresnel);
+    float envHorizon = exp2(-16.0 * (R.y - 0.05) * (R.y - 0.05)) * saturate(0.64 + 0.36 * R.x);
+    float envUpperRibbon = exp2(-23.0 * (R.y - 0.33) * (R.y - 0.33));
+    float envLowerRim = exp2(-20.0 * (R.y + 0.29) * (R.y + 0.29)) * 0.80;
+    float clearcoatEnv = (envHorizon * 0.25 + envUpperRibbon * 0.19 + envLowerRim * 0.15) * (0.18 + 0.82 * glassFresnel);
 
     float3 H1 = normalize(V + float3(0.42, -0.30, 0.86));
     float3 H2 = normalize(V + float3(-0.24, 0.58, 0.78));
@@ -448,26 +448,26 @@ fragment float4 wave_fragment(
     float ndh2 = abs(dot(N, H2));
     float ndh3 = abs(dot(N, H3));
 
-    // Broader liquid-satin sheen (`pow 26..36`) + rounded wet-glass clearcoat (`pow 95..175`, never needle-sharp!)
-    float specSatin = pow(ndh1, 34.0) * 0.155 + pow(ndh2, 28.0) * 0.098 + pow(ndh3, 22.0) * 0.062;
-    float specMirror = (pow(ndh1, 115.0) * 0.27 + pow(ndh2, 95.0) * 0.155 + pow(ndh3, 175.0) * 0.165) * causticAA;
-    float glassSpec = (specSatin + specMirror + clearcoatEnv) * (0.30 + 0.70 * oneMinusCos) * mix(0.95, 1.05, stripe);
+    // Stronger liquid-satin sheen (`pow 26..38`) + brighter wet-glass clearcoat (`pow 110..195`)
+    float specSatin = pow(ndh1, 36.0) * 0.195 + pow(ndh2, 30.0) * 0.125 + pow(ndh3, 24.0) * 0.080;
+    float specMirror = (pow(ndh1, 130.0) * 0.35 + pow(ndh2, 105.0) * 0.205 + pow(ndh3, 195.0) * 0.220) * causticAA;
+    float glassSpec = (specSatin + specMirror + clearcoatEnv) * (0.32 + 0.68 * oneMinusCos) * mix(0.95, 1.05, stripe);
 
-    // Thicker, cushioned optical glass fold-crest rim (`smoothAbsEdotN ≈ 0.078`, width `0.068`)
-    // + wide velvety inner wall glow (`≈ 0.165`, width `0.125`) so wave edges look thick & rounded!
-    float foldDelta = (smoothAbsEdotN - 0.078) / 0.068;
+    // Thicker, cushioned optical glass fold-crest rim (`smoothAbsEdotN ≈ 0.076`, width `0.066`)
+    // + wide velvety inner wall glow (`≈ 0.160`, width `0.122`) so wave edges look thick & rounded!
+    float foldDelta = (smoothAbsEdotN - 0.076) / 0.066;
     float glassCausticLine = exp2(-foldDelta * foldDelta * 1.4427) * causticAA;
-    float sheenDelta = (smoothAbsEdotN - 0.165) / 0.125;
-    float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * 0.115;
+    float sheenDelta = (smoothAbsEdotN - 0.160) / 0.122;
+    float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * 0.130;
 
     float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55);
     float vEdge = saturate(in.tex1.w) * silhouetteFeather;
 
-    // Ultra-transparent dark interior (`body = 0.0020`) + thicker glossy rim, cushioned caustic wall, and wet clearcoat!
-    float body = 0.0020 * pow(oneMinusCos, 2.4) * mix(0.93, 1.07, stripe);
-    float rim = u.fresnel * (pow(fl.b, 1.95) * 0.265 + glassFresnel * 0.215 + satinFoldSheen);
-    float caustic = u.brightness * (fl.r * 0.165 * causticAA + glassCausticLine * 0.130);
-    float specContribution = (0.68 + 0.48 * u.brightness) * glassSpec;
+    // Ultra-transparent dark interior (`body = 0.0016`) + richer glossy rim, caustic wall, and boosted wet clearcoat!
+    float body = 0.0016 * pow(oneMinusCos, 2.5) * mix(0.93, 1.07, stripe);
+    float rim = u.fresnel * (pow(fl.b, 1.95) * 0.275 + glassFresnel * 0.235 + satinFoldSheen);
+    float caustic = u.brightness * (fl.r * 0.175 * causticAA + glassCausticLine * 0.145);
+    float specContribution = (0.78 + 0.56 * u.brightness) * glassSpec;
 
     float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
     float specVal = specContribution * falloffFac * vEdge * u.radianceGain;
@@ -506,9 +506,9 @@ fragment float4 wave_only_composite_fragment(
     float2 px = 1.0 / max(texDims, float2(1.0));
     float resScale = clamp(texDims.y / 1080.0, 1.0, 2.1);
 
-    // Compact radii (dialed back from `1.45 / 3.10` -> `0.95 / 1.95`) so interior sheen stays crystal-sharp!
-    float2 r1 = px * (0.95 * resScale);
-    float2 r2 = px * (1.95 * resScale);
+    // Sweet-spot radii (`1.12 / 2.30` — a subtle touch softer than `0.95 / 1.95`, cleaner than `1.45 / 3.10`)!
+    float2 r1 = px * (1.12 * resScale);
+    float2 r2 = px * (2.30 * resScale);
 
     float2 c0 = waveAccumTex.sample(linearClamp, in.uv).rg;
 
@@ -553,11 +553,11 @@ fragment float4 wave_only_composite_fragment(
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0,  r2.y)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0, -r2.y)).rg;
 
-    float2 crispBase = mix(c0, (c0 * 0.44 + (cE + cW + cS + cN) * 0.09 + (cSE + cSW + cNE + cNW) * 0.05), 0.52);
-    float2 edgeCushion = tangentAA * 0.68 + ((cE + cW + cS + cN) * 0.14 + outerRing * 0.11) * 0.32;
+    float2 crispBase = mix(c0, (c0 * 0.40 + (cE + cW + cS + cN) * 0.10 + (cSE + cSW + cNE + cNW) * 0.05), 0.62);
+    float2 edgeCushion = tangentAA * 0.62 + ((cE + cW + cS + cN) * 0.14 + outerRing * 0.11) * 0.38;
 
-    float edgeFactor = smoothstep(0.006, 0.095, gradLen);
-    float2 w = max(mix(crispBase, edgeCushion, edgeFactor * 0.88), 0.0);
+    float edgeFactor = smoothstep(0.005, 0.090, gradLen);
+    float2 w = max(mix(crispBase, edgeCushion, edgeFactor * 0.90), 0.0);
 
     // Sample the rendered background (`bgTex`) both locally and smoothly across the horizon so the translucent
     // silk-glass wave inherits a pastel/medium-tinted version of the background hue:
@@ -577,14 +577,15 @@ fragment float4 wave_only_composite_fragment(
 
     // Medium-pastel glass tint for colored backgrounds:
     // Caps saturation around `0.42..0.48` and lifts white mixing so pure red (`S=1`) becomes medium-pinkish!
+    // Specular clearcoat tint stays pearlescent/wet (`S * 0.20`) so strong gloss gleams like liquid glass!
     float pastelSat = saturate(bgHSV.y * 0.46);
     float3 coloredBodyTint = hsv2rgb_ps3(float3(bgHSV.x, pastelSat, 1.0));
     coloredBodyTint = mix(coloredBodyTint, float3(1.0, 0.98, 1.0), 0.12);
-    float3 coloredSpecTint = hsv2rgb_ps3(float3(bgHSV.x, saturate(bgHSV.y * 0.24), 1.0));
+    float3 coloredSpecTint = hsv2rgb_ps3(float3(bgHSV.x, saturate(bgHSV.y * 0.20), 1.0));
 
     // Authentic PS3 cool steel-blue / ice-sapphire wave tint on a completely black background (`image-3,4,8`)!
     float3 blackBodyTint = float3(0.75, 0.81, 1.00);
-    float3 blackSpecTint = float3(0.85, 0.90, 1.00);
+    float3 blackSpecTint = float3(0.87, 0.92, 1.00);
 
     // Smoothly transition from PS3 cool-blue on pitch-black (`bgPeak < 0.01`) to background-matched pastel tint
     float hasColorBg = smoothstep(0.008, 0.075, bgPeak);
@@ -595,7 +596,7 @@ fragment float4 wave_only_composite_fragment(
 
     // Gloss-preserving soft-knee optical glass compression across overlapping wave layers:
     float peak = max(tintedWave.r, max(tintedWave.g, tintedWave.b));
-    float3 compressed = tintedWave / (1.0 + 0.72 * peak + 0.28 * tintedWave);
+    float3 compressed = tintedWave / (1.0 + 0.65 * peak + 0.25 * tintedWave);
     return float4(compressed, 0.0);
 }
 
@@ -794,7 +795,7 @@ fragment float4 composite_tonemap_fragment(
     //   H2.xyz = rsqrt(H4.xyz + 1.0)
     //   H3.xyz = max(_Glare * _GlareWeight - _Threshold, 0.0)
     //   R0.xyz = H0.xyz * H2.xyz + H3.xyz
-    float2 ts = p.texelSize * 0.85;
+    float2 ts = p.texelSize * 0.96;
     float3 sC  = hdrScene.sample(linearClamp, in.uv).rgb;
     float3 sN  = hdrScene.sample(linearClamp, in.uv + float2( 0.0, -ts.y)).rgb;
     float3 sS  = hdrScene.sample(linearClamp, in.uv + float2( 0.0,  ts.y)).rgb;
@@ -810,7 +811,7 @@ fragment float4 composite_tonemap_fragment(
     float3 tent = sC * 0.25 + (sN + sS + sW + sE) * 0.125 + (sNW + sNE + sSW + sSE) * 0.0625;
     float3 edgeDiff = abs(sC - tent);
     float edgeContrast = max(edgeDiff.r, max(edgeDiff.g, edgeDiff.b));
-    float edgeSoftness = smoothstep(0.012, 0.22, edgeContrast) * 0.45;
+    float edgeSoftness = smoothstep(0.011, 0.21, edgeContrast) * 0.52;
     float3 scene = mix(sC, tent, edgeSoftness);
 
     float3 h4 = max(scene * p.exposure, 0.0);
