@@ -1049,17 +1049,13 @@ public enum XMBConfigSelfTest {
             if let note = singleInstanceNote {
                 print(note)
             }
-            if let note = waveDriftNote {
-                print(note)
-            }
-            if let note = waveDriftSettingNote {
-                print(note)
-            }
-            if let note = wavePerfNote {
-                print(note)
-            }
-            if let note = metalProbeNote {
-                print(note)
+            // GitHub keeps only about a dozen annotations per check run, so related lines are joined into one:
+            // otherwise the oldest notices (Firmware wave) and the newest (Metal probe) silently disappear.
+            for group in [[waveDriftNote, waveDriftSettingNote], [wavePerfNote, metalProbeNote]] {
+                let lines = group.compactMap { $0 }
+                if !lines.isEmpty {
+                    print(lines.joined(separator: " "))
+                }
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",
                          waveStats.onScreenShare, waveStats.medianDepth, waveStats.medianMotion))
