@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import simd
 #if canImport(Darwin)
 import Darwin
@@ -1021,6 +1022,13 @@ public enum XMBConfigSelfTest {
             )
         }
 
+        // 22. Metal probe: can a GPU code path be verified on this machine at all? Printed as a notice, never
+        //     asserted — a runner without a usable GPU must not fail the build.
+        var metalProbeNote: String?
+        do {
+            metalProbeNote = metalProbe()
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
             if let note = defaultConfigNote {
@@ -1048,6 +1056,9 @@ public enum XMBConfigSelfTest {
                 print(note)
             }
             if let note = wavePerfNote {
+                print(note)
+            }
+            if let note = metalProbeNote {
                 print(note)
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",
@@ -1163,6 +1174,66 @@ public enum XMBConfigSelfTest {
             return false
         } catch {
             return true
+        }
+    }
+    // MARK: - Metal Probe
+
+    /// Can this machine create a Metal device, compile a kernel at runtime, run it and read the result back? A GPU port
+    /// of the wave surface evaluation can only be verified numerically where all four work, so the answer is printed
+    /// and never asserted.
+    private static func metalProbe() -> String {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            return "Metal probe: no device — MTLCreateSystemDefaultDevice() returned nil, so a GPU path cannot be "
+                + "verified on this runner."
+        }
+        let source = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void osxmb_probe(device float4 *out, constant float4 &scale, uint id [[thread_position_in_grid]]) {
+            out[id] = float4(float(id), float(id) * 2.0, float(id) * 3.0, 1.0) * scale;
+        }
+        """
+        do {
+            guard let queue = device.makeCommandQueue(),
+                  let library = try device.makeLibrary(source: source, options: nil),
+                  let function = library.makeFunction(name: "osxmb_probe"),
+                  let pipeline = try device.makeComputePipelineState(function: function),
+                  let buffer = device.makeBuffer(
+                    length: 64 * MemoryLayout<SIMD4<Float>>.stride,
+                    options: .storageModeShared
+                  ),
+                  let command = queue.makeCommandBuffer(),
+                  let encoder = command.makeComputeCommandEncoder() else {
+                return "Metal probe: \(device.name) answered, but a queue / library / pipeline / buffer / encoder "
+                    + "could not be created."
+            }
+            var scale = SIMD4<Float>(2.0, 2.0, 2.0, 2.0)
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(buffer, offset: 0, index: 0)
+            encoder.setBytes(&scale, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+            encoder.dispatchThreads(
+                MTLSize(width: 64, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 1, depth: 1)
+            )
+            encoder.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            let ran = command.status == .completed
+            let values = buffer.contents().bindMemory(to: SIMD4<Float>.self, capacity: 64)
+            var exact = ran
+            for i in 0..<64 where values[i] != SIMD4<Float>(Float(i) * 2.0, Float(i) * 4.0, Float(i) * 6.0, 2.0) {
+                exact = false
+            }
+            let family = device.supportsFamily(.apple1) ? "apple1"
+                : (device.supportsFamily(.mac1) ? "mac1" : "other")
+            let verdict = exact ? "a GPU surface evaluation can be verified here"
+                : "the GPU readback is wrong, so a GPU port stays unverifiable here"
+            return "Metal probe: \(device.name) (\(device.isLowPower ? "integrated" : "discrete"), \(family), "
+                + "max buffer \(device.maxBufferLength / (1024 * 1024)) MB) — runtime kernel \(ran ? "ran" : "FAILED"), "
+                + "readback \(exact ? "exact" : "WRONG"): \(verdict)."
+        } catch {
+            return "Metal probe: \(device.name) is there, but compiling the probe kernel threw "
+                + "\(error.localizedDescription)."
         }
     }
 }
