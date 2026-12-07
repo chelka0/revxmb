@@ -7,19 +7,23 @@ import UniformTypeIdentifiers
 //
 // {
 //   "format": "osxmb-config",
-//   "version": 1,
-//   "name": "Мой вид",
-//   "app": "OSXMB 1.1.0",
-//   "createdAt": "2026-12-06T12:00:00Z",
+//   "version": 2,
+//   "name": "OG XMB",
+//   "app": "OSXMB 1.2.0",
+//   "createdAt": "2026-12-07T12:00:00Z",
 //   "waveMotion": { "speed": 1, "ffdMode": "preset", ... },
-//   "waveShape":  { "amplitude": 1.2, "layers": "3", ... },
+//   "waveShape":  { "amplitude": 1, "folds": 1, ... },
 //   ...
-//   "theme": { "colorMode": "ps3_auto", "month": 12, "timeOfDay": "auto", "preset": "day", "customColor": "#1F5CC7" }
+//   "theme": { "colorMode": "preset", "month": 4, "timeOfDay": "day", "preset": "yoake", "customColor": "#1F5CC7" }
 // }
 //
-// Reading is deliberately tolerant: missing keys fall back to the PS3 reference values, out-of-range numbers are
+// Reading is deliberately tolerant: missing keys fall back to the defaults (OG XMB), out-of-range numbers are
 // clamped, unknown keys are skipped and reported, numbers may be written as strings ("1,25"), colors as "#RRGGBB",
 // [r, g, b] (0...1 or 0...255) or {"r":…,"g":…,"b":…}, choices by id ("ffd1") or by number.
+//
+// Version 2 (OSXMB 1.2) replaced the approximate wave by the firmware port: version-1 files keep their look, but
+// their six motion/shape multipliers belonged to the old engine and are skipped (reported); the synthetic layer keys
+// of version 1 (`waveShape.layers/layer1..3/spread`) are accepted silently.
 // ============================================================================
 
 // MARK: - Theme Snapshot (background color scheme stored alongside the look)
@@ -45,13 +49,13 @@ public struct XMBThemeSnapshot: Equatable {
         self.customColor = customColor
     }
 
-    /// Default PS3 theme (auto by date & time) used as the base for partially specified `theme` sections.
+    /// Default theme (the OG XMB config's: PS3 `yoake` preset) used as the base for partially specified `theme` sections.
     public static var standard: XMBThemeSnapshot {
         XMBThemeSnapshot(
-            colorMode: .ps3Auto,
-            month: Calendar.current.component(.month, from: Date()),
-            timeOfDay: .auto,
-            presetName: "day",
+            colorMode: .originalPreset,
+            month: 4,
+            timeOfDay: .day,
+            presetName: "yoake",
             customColor: XMBColorRGB(r: 0.12, g: 0.36, b: 0.78)
         )
     }
@@ -77,6 +81,8 @@ public struct XMBConfigImportReport {
     public var clampedKeys: [String] = []
     public var invalidKeys: [String] = []
     public var unknownKeys: [String] = []
+    /// Motion/shape multipliers of a version-1 file (old approximate wave), skipped on import.
+    public var legacyKeys: [String] = []
     public var fileVersion: Int = XMBConfigFile.currentVersion
     public var hasTheme: Bool = false
 
@@ -91,7 +97,10 @@ public struct XMBConfigImportReport {
         var parts: [String] = []
         parts.append("Загружен конфиг «\(source)»: применено параметров — \(appliedKeys)")
         if missingKeys > 0 {
-            parts.append("отсутствуют в файле — \(missingKeys) (взяты значения PS3)")
+            parts.append("отсутствуют в файле — \(missingKeys) (взяты значения по умолчанию)")
+        }
+        if !legacyKeys.isEmpty {
+            parts.append("движение/форма старой волны (v1) пропущены — \(legacyKeys.count): новая волна повторяет прошивку PS3")
         }
         if !clampedKeys.isEmpty {
             parts.append("ограничено диапазоном — \(clampedKeys.count)")
@@ -141,12 +150,18 @@ public enum XMBConfigFileError: LocalizedError {
 
 public enum XMBConfigFile {
     public static let formatID = "osxmb-config"
-    public static let currentVersion = 1
+    public static let currentVersion = 2
     public static let fileExtension = "osxmb"
     public static let themeSection = "theme"
     static let maxFileSize = 4 * 1024 * 1024
     static let metadataKeys: Set<String> = ["format", "version", "name", "app", "createdAt", "comment", "$schema"]
     static let themeKeys: Set<String> = ["colorMode", "month", "timeOfDay", "preset", "customColor"]
+    /// Keys of version 1 that no longer exist (the three synthetic layers); accepted silently.
+    static let retiredKeys: Set<String> = ["waveShape.layers", "waveShape.layer1", "waveShape.layer2",
+                                           "waveShape.layer3", "waveShape.spread"]
+    /// Multipliers that drove the approximate wave of version 1; their values do not carry over to the firmware port.
+    static let engineV1Keys: Set<String> = ["waveMotion.speed", "waveMotion.inertia", "waveMotion.turbulence",
+                                            "waveShape.amplitude", "waveShape.folds", "waveShape.width"]
 
     /// Uniform type of `*.osxmb` (declared as `io.github.chelka0.osx-xmb.config` in the bundle Info.plist).
     public static var contentType: UTType {
@@ -344,6 +359,10 @@ public enum XMBConfigFile {
                 continue
             }
             recognized += 1
+            if report.fileVersion < 2 && engineV1Keys.contains(spec.key) {
+                report.legacyKeys.append(spec.key)
+                continue
+            }
             switch apply(raw, spec: spec, to: &tuning) {
             case .applied:
                 report.appliedKeys += 1
@@ -373,6 +392,7 @@ public enum XMBConfigFile {
         report.clampedKeys.sort()
         report.invalidKeys.sort()
         report.unknownKeys.sort()
+        report.legacyKeys.sort()
         return (XMBConfigDocument(name: name, tuning: tuning, theme: theme), report)
     }
 
@@ -433,13 +453,14 @@ public enum XMBConfigFile {
                     continue
                 }
                 for sub in dict.keys {
-                    if XMBTuning.spec(forKey: "\(key).\(sub)") == nil {
-                        report.unknownKeys.append("\(key).\(sub)")
+                    let flatKey = "\(key).\(sub)"
+                    if XMBTuning.spec(forKey: flatKey) == nil && !retiredKeys.contains(flatKey) {
+                        report.unknownKeys.append(flatKey)
                     }
                 }
                 continue
             }
-            if XMBTuning.spec(forKey: key) != nil {
+            if XMBTuning.spec(forKey: key) != nil || retiredKeys.contains(key) {
                 continue // flat "section.key" entry
             }
             report.unknownKeys.append(key)

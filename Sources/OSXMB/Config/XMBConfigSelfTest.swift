@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 /// Headless self-test of the configurator registry and the `*.osxmb` codec.
 /// Run with `OSXMB.app/Contents/MacOS/OSXMB --selftest` (CI does) — exits with status 1 on any failure.
@@ -86,6 +87,7 @@ public enum XMBConfigSelfTest {
           "version": 99,
           "name": "  Messy  ",
           "waveShape": { "amplitude": 9999, "layers": "2", "bogus": 1 },
+          "waveMotion": { "ffdMode": "2" },
           "particles": { "enabled": "off", "color": [255, 128, 0], "colorMode": "custom", "density": true },
           "glow": { "exposure": "1,25", "hdr": 1 },
           "waveColor": { "hueShift": null, "color": { "r": 0.1, "g": 0.2, "b": 0.3 } },
@@ -100,7 +102,8 @@ public enum XMBConfigSelfTest {
             check(decoded.name == "Messy", "name not trimmed: \(decoded.name)")
             check(t.amplitude == 2.5, "amplitude not clamped: \(t.amplitude)")
             check(report.clampedKeys.contains("waveShape.amplitude"), "clamp not reported")
-            check(t.layerCount == 2, "string choice not parsed: \(t.layerCount)")
+            check(t.ffdMode == 2, "numeric string choice not parsed: \(t.ffdMode)")
+            check(!report.unknownKeys.contains("waveShape.layers"), "retired layer key reported as unknown")
             check(!t.particlesEnabled, "string bool not parsed")
             check(t.particleColorMode == 2, "choice id not parsed")
             check(t.particleColor.hexString == "#FF8000", "0...255 color not parsed: \(t.particleColor.hexString)")
@@ -133,12 +136,11 @@ public enum XMBConfigSelfTest {
         var broken = XMBTuning()
         broken.amplitude = Double.nan
         broken.zoom = 99.0
-        broken.layerCount = 7
         broken.ffdMode = 12
         broken.sanitize()
         check(broken.amplitude == reference.amplitude, "NaN not repaired")
         check(broken.zoom == 2.0, "out-of-range value not clamped")
-        check(broken.layerCount == reference.layerCount && broken.ffdMode == reference.ffdMode, "invalid choices not repaired")
+        check(broken.ffdMode == reference.ffdMode, "invalid choices not repaired")
 
         // 8. Built-in presets stay inside the registered ranges and have unique ids.
         var presetIDs = Set<String>()
@@ -162,8 +164,56 @@ public enum XMBConfigSelfTest {
             check(XMBTuning.spec(forKey: key) != nil, "missing configurator key \(key)")
         }
 
+        // 11. Version-1 files (OSXMB 1.1, approximate wave) keep their look; their old motion/shape multipliers are skipped.
+        let legacy = """
+        {
+          "format": "osxmb-config", "version": 1, "name": "Old",
+          "waveMotion": { "speed": 0.8528, "turbulence": 2.76, "ffdMode": "ffd3" },
+          "waveShape": { "amplitude": 1.27, "layers": "3", "layer1": 0.97, "spread": 1.17, "zoom": 1.2 },
+          "waveMaterial": { "fill": 7.0 }
+        }
+        """
+        do {
+            let (decoded, report) = try XMBConfigFile.decode(Data(legacy.utf8))
+            let t = decoded.tuning
+            check(t.waveSpeed == reference.waveSpeed && t.turbulence == reference.turbulence, "v1 motion multipliers applied")
+            check(t.amplitude == reference.amplitude, "v1 shape multiplier applied")
+            check(t.ffdMode == 3 && abs(t.zoom - 1.2) < 1e-9 && abs(t.bodyFill - 7.0) < 1e-9, "v1 look keys not applied")
+            check(report.legacyKeys == ["waveMotion.speed", "waveMotion.turbulence", "waveShape.amplitude"],
+                  "v1 legacy keys not reported: \(report.legacyKeys)")
+            check(report.unknownKeys.isEmpty, "retired v1 keys reported as unknown: \(report.unknownKeys)")
+        } catch {
+            check(false, "v1 decode threw: \(error.localizedDescription)")
+        }
+
+        // 12. Firmware wave: hashed noise and `ffd_shader0..3` closed forms against the emulated microcode,
+        //     then 10 s of frames checked against the console's statistics (on screen 0.56..0.61, depth ~8.65,
+        //     0.00064 NDC per frame).
+        let hashRef: [(UInt32, Float)] = [(1, -0.226373076), (2, 0.293632865), (3, -0.257185221), (1083, 0.702616930)]
+        for (n, expected) in hashRef {
+            check(abs(XMBSplineSimulator.hashNoise(n) - expected) < 1e-6, "noise hash h(\(n)) wrong")
+        }
+        let ffdRef: [SIMD2<Float>] = [
+            SIMD2<Float>(0.4275000, 0.2417569), SIMD2<Float>(0.2750000, 0.5457163),
+            SIMD2<Float>(0.4250000, -0.7810461), SIMD2<Float>(0.3000000, 0.2170712)
+        ]
+        for n in 0..<4 {
+            let got = XMBSplineSimulator.ffdShader(n, 0.5, 0.25, 0.75, 3.964)
+            check(simd_length(got - ffdRef[n]) < 2e-4, "ffd_shader\(n) closed form wrong: \(got)")
+        }
+        let waveStats = XMBSplineSimulator.selfTestStatistics(seconds: 10.0)
+        check(waveStats.finite, "firmware wave produced non-finite vertices")
+        check(waveStats.onScreenShare > 0.3 && waveStats.onScreenShare < 0.9,
+              "firmware wave on-screen share \(waveStats.onScreenShare) (console 0.56..0.61)")
+        check(waveStats.medianDepth > 6.5 && waveStats.medianDepth < 11.0,
+              "firmware wave median depth \(waveStats.medianDepth) (console 8.65)")
+        check(waveStats.medianMotion > 0.0001 && waveStats.medianMotion < 0.004,
+              "firmware wave motion \(waveStats.medianMotion) NDC/frame (console 0.00064)")
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
+            print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",
+                         waveStats.onScreenShare, waveStats.medianDepth, waveStats.medianMotion))
             return true
         }
         print("OSXMB config self-test FAILED (\(failures.count) of \(checks) checks):")

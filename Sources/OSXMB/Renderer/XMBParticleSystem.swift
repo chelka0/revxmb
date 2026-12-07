@@ -127,8 +127,17 @@ public final class XMBParticleSystem {
 
         let usableCount = min(spawnCount, splineVertices?.count ?? 0)
         if let verts = splineVertices, usableCount > 0 {
-            // Spawn only on the drawn layers (`waveShape.layers`: sheets are stored contiguously)
-            let idx = Int(nextFloat01() * Float(usableCount - 1))
+            // The firmware sheet reaches well past both screen edges (about 40% of it is off-screen, as on the console):
+            // prefer a vertex inside the view so the sparkle density on screen stays as calibrated
+            var idx = Int(nextFloat01() * Float(usableCount - 1))
+            for _ in 0..<6 {
+                let probe = verts[idx]
+                let w = probe.pw
+                if w > 0.1 && abs(probe.px) <= w * 1.05 && abs(probe.py) <= w * 1.05 {
+                    break
+                }
+                idx = Int(nextFloat01() * Float(usableCount - 1))
+            }
             let v = verts[idx]
             let rawN = SIMD3<Float>(v.nx, v.ny, v.nz)
             let nLen = simd_length(rawN)
@@ -143,10 +152,11 @@ public final class XMBParticleSystem {
                 v.nw + nextSignedFloat() * 0.34 * t.spread
             )
         } else {
+            // No wave yet: a shell around the ribbon's place in eye space (the eye sits at z = +2 in the scene)
             spawnPos = SIMD3<Float>(
                 nextSignedFloat() * 7.2,
-                nextSignedFloat() * 0.85 - 0.32,
-                params.pos.z + nextSignedFloat() * 1.1
+                nextSignedFloat() * 1.2 - 0.6,
+                params.pos.z - XMBSplineSimulator.eyeDistance + nextSignedFloat() * 1.4
             )
         }
 

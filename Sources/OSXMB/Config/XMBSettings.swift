@@ -80,7 +80,8 @@ public final class XMBSettings: ObservableObject {
     }
 
     /// Every fine-grained look parameter of the waves, sparkles, glow & background (configurator).
-    /// All defaults reproduce the reference PS3 look; persisted (debounced) as an `*.osxmb` JSON document.
+    /// Defaults = the bundled OG XMB look on the firmware-accurate wave; persisted (debounced) as an `*.osxmb` JSON
+    /// document (a version-1 document from OSXMB 1.1 keeps its look; its old motion/shape multipliers are dropped).
     @Published public var tuning: XMBTuning {
         didSet { scheduleTuningSave() }
     }
@@ -145,10 +146,11 @@ public final class XMBSettings: ObservableObject {
         let d = UserDefaults.standard
         d.register(defaults: [
             "isPaused": false,
-            "colorMode": XMBColorMode.ps3Auto.rawValue,
-            "selectedMonth": Calendar.current.component(.month, from: Date()),
-            "timeOfDayChoice": XMBTimeOfDayChoice.auto.rawValue,
-            "selectedPresetName": "day",
+            // Default theme = the bundled OG XMB config's (`theme`: PS3 `yoake` preset)
+            "colorMode": XMBColorMode.originalPreset.rawValue,
+            "selectedMonth": 4,
+            "timeOfDayChoice": XMBTimeOfDayChoice.day.rawValue,
+            "selectedPresetName": "yoake",
             "customColorRed": 0.12,
             "customColorGreen": 0.36,
             "customColorBlue": 0.78,
@@ -159,15 +161,15 @@ public final class XMBSettings: ObservableObject {
         ])
 
         self.isPaused = d.bool(forKey: "isPaused")
-        self.colorMode = XMBColorMode(rawValue: d.string(forKey: "colorMode") ?? "") ?? .ps3Auto
+        self.colorMode = XMBColorMode(rawValue: d.string(forKey: "colorMode") ?? "") ?? .originalPreset
         self.selectedMonth = max(1, min(12, d.integer(forKey: "selectedMonth")))
-        self.timeOfDayChoice = XMBTimeOfDayChoice(rawValue: d.string(forKey: "timeOfDayChoice") ?? "") ?? .auto
-        self.selectedPresetName = d.string(forKey: "selectedPresetName") ?? "day"
+        self.timeOfDayChoice = XMBTimeOfDayChoice(rawValue: d.string(forKey: "timeOfDayChoice") ?? "") ?? .day
+        self.selectedPresetName = d.string(forKey: "selectedPresetName") ?? "yoake"
         self.customColorRed = d.double(forKey: "customColorRed")
         self.customColorGreen = d.double(forKey: "customColorGreen")
         self.customColorBlue = d.double(forKey: "customColorBlue")
         self.tuning = XMBSettings.loadPersistedTuning(from: d)
-        self.tuningName = d.string(forKey: Self.tuningNameKey) ?? "Мой вид OSXMB"
+        self.tuningName = d.string(forKey: Self.tuningNameKey) ?? "OG XMB"
         self.includeThemeInConfig = d.bool(forKey: "includeThemeInConfig")
         self.targetFPS = [30, 60, 120].contains(d.integer(forKey: "targetFPS")) ? d.integer(forKey: "targetFPS") : 60
         self.pauseOnBatteryPowerSave = d.bool(forKey: "pauseOnBatteryPowerSave")

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Generates docs/CONFIG_REFERENCE.md (the `*.osxmb` parameter reference) from the Swift registry.
+"""Generates docs/CONFIG_REFERENCE.md (the `*.osxmb` parameter reference) and `configs/OG XMB.osxmb` (the default
+look as a config file) from the Swift registry.
 
 The single source of truth is `Sources/OSXMB/Config/XMBTuning.swift` (`XMBTuning` defaults + `XMBTuning.specs`).
-Re-run after adding / changing configurator parameters:
+Re-run after adding / changing configurator parameters or defaults:
 
     python3 scripts/gen_config_reference.py
 """
@@ -13,6 +14,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TUNING = ROOT / "Sources/OSXMB/Config/XMBTuning.swift"
 OUTPUT = ROOT / "docs/CONFIG_REFERENCE.md"
+DEFAULT_CONFIG = ROOT / "configs/OG XMB.osxmb"
+FORMAT_VERSION = 2
+DEFAULT_THEME = {"colorMode": "preset", "month": 4, "timeOfDay": "day", "preset": "yoake", "customColor": "#1F5CC7"}
 
 SECTION_TITLES = {
     "waveMotion": "Движение волны",
@@ -149,18 +153,19 @@ def main():
         "",
         "> Файл сгенерирован `scripts/gen_config_reference.py` из реестра `Sources/OSXMB/Config/XMBTuning.swift` — не правьте вручную.",
         "",
-        f"Конфигуратор управляет **{len(specs)} параметрами**. Значения по умолчанию (столбец «PS3») в точности воспроизводят",
-        "эталонный вид PS3. Конфиг — обычный JSON (UTF-8); при импорте можно указывать только нужные ключи — остальные берутся",
-        "из оригинала PS3.",
+        f"Конфигуратор управляет **{len(specs)} параметрами**. Значения по умолчанию (столбец «По умолч.») — вид **OG XMB**",
+        "(`configs/OG XMB.osxmb`). Множители движения и формы волны (`waveMotion`, `waveShape`) по умолчанию равны `1` / `0`",
+        "и в точности повторяют прошивку PS3. Конфиг — обычный JSON (UTF-8); при импорте можно указывать только нужные ключи —",
+        "остальные берутся из значений по умолчанию.",
         "",
         "## Структура файла",
         "",
         "```json",
         "{",
         '  "format": "osxmb-config",',
-        '  "version": 1,',
+        '  "version": 2,',
         '  "name": "Мой вид OSXMB",',
-        '  "waveShape": { "amplitude": 1.25, "layers": "3" },',
+        '  "waveShape": { "amplitude": 1.25, "folds": 1.2 },',
         '  "particles": { "density": 1.5, "colorMode": "custom", "color": "#FFDB9E" },',
         '  "glow": { "waveBloom": 1.4 },',
         '  "theme": { "colorMode": "fixed_month", "month": 7, "timeOfDay": "higure", "preset": "day", "customColor": "#1F5CC7" }',
@@ -168,6 +173,10 @@ def main():
         "```",
         "",
         "- `format` / `version` / `name` / `app` / `createdAt` — метаданные (`format` должен быть `osxmb-config`, если указан).",
+        "- `version` 2 — OSXMB 1.2+ (волна — порт прошивки PS3). В файлах версии 1 (OSXMB 1.1) ключи `waveMotion.speed`,",
+        "  `waveMotion.inertia`, `waveMotion.turbulence`, `waveShape.amplitude`, `waveShape.folds`, `waveShape.width` относились",
+        "  к старой приближённой волне и при импорте пропускаются (об этом сообщается); ключи `waveShape.layers`, `layer1..3`,",
+        "  `spread` (три синтетических слоя) больше не существуют и молча игнорируются.",
         "- Числа записываются с точностью до 4 знаков; при импорте принимаются также строки с запятой (`\"1,25\"`).",
         "- Проценты хранятся долями: `0.5` = 50 %. Углы — в градусах.",
         "- Флаги: `true/false` (при импорте также `1/0`, `yes/no`, `on/off`, `да/нет`).",
@@ -186,7 +195,7 @@ def main():
     for section, items in by_section.items():
         lines.append(f"## `{section}` — {SECTION_TITLES.get(section, section)}")
         lines.append("")
-        lines.append("| Ключ | Параметр | Диапазон / значения | PS3 | Описание |")
+        lines.append("| Ключ | Параметр | Диапазон / значения | По умолч. | Описание |")
         lines.append("|---|---|---|---|---|")
         for spec in items:
             key = spec["key"].split(".", 1)[1]
@@ -213,6 +222,39 @@ def main():
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT.write_text("\n".join(lines), encoding="utf-8")
     print(f"wrote {OUTPUT.relative_to(ROOT)}: {len(specs)} parameters in {len(by_section)} sections")
+    write_default_config(defaults, specs, by_section)
+
+
+def json_value(spec, default):
+    if spec["kind"] == "num":
+        return num(default)
+    if spec["kind"] == "flag":
+        return "true" if default else "false"
+    if spec["kind"] == "color":
+        return json.dumps(hex_color(default))
+    for value, oid, _ in spec["options"]:
+        if int(value) == default:
+            return json.dumps(oid)
+    return str(default)
+
+
+def write_default_config(defaults, specs, by_section):
+    """`configs/OG XMB.osxmb` in the exact layout `XMBConfigFile.encode` writes."""
+    blocks = [
+        '  "format": "osxmb-config"',
+        f'  "version": {FORMAT_VERSION}',
+        '  "name": "OG XMB"',
+        '  "app": "OSXMB 1.2.0"',
+        '  "createdAt": "2026-12-07T18:18:03Z"',
+    ]
+    for section, items in by_section.items():
+        entries = [f'    "{spec["key"].split(".", 1)[1]}": {json_value(spec, defaults[spec["kp"]])}' for spec in items]
+        blocks.append(f'  "{section}": {{\n' + ",\n".join(entries) + "\n  }")
+    theme = [f'    "{k}": {json.dumps(v, ensure_ascii=False)}' for k, v in DEFAULT_THEME.items()]
+    blocks.append('  "theme": {\n' + ",\n".join(theme) + "\n  }")
+    DEFAULT_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    DEFAULT_CONFIG.write_text("{\n" + ",\n".join(blocks) + "\n}\n", encoding="utf-8")
+    print(f"wrote {DEFAULT_CONFIG.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

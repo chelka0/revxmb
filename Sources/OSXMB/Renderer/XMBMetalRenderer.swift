@@ -281,7 +281,8 @@ public final class XMBSharedGPUCore {
 
         // Initialize Spline & Particle simulators + triple-buffered dynamic Metal buffers
         // Ultra-dense longitudinal & cross-ribbon tessellation (`512 × 208` per layer) makes silhouette arcs liquid-smooth!
-        self.splineSim = XMBSplineSimulator(numU: 512, numV: 208)
+        // One firmware sheet: 16 × 32 segments along the 19 lines, 16 × 12 across them (console: 128 × 128 vertices)
+        self.splineSim = XMBSplineSimulator(numU: 512, numV: 192)
         // Pool of 2 × 960 motes: `particles.density = 100%` keeps the exact PS3 count, up to 200% in the configurator
         self.particleSim = XMBParticleSystem(maxParticles: XMBParticleSystem.referenceCount * 2)
 
@@ -434,9 +435,6 @@ public final class XMBSharedGPUCore {
         shape.amplitude = Float(tune.amplitude)
         shape.foldDepth = Float(tune.foldDepth)
         shape.ribbonWidth = Float(tune.ribbonWidth)
-        shape.layerSpread = Float(tune.layerSpread)
-        shape.layerGains = SIMD3<Float>(Float(tune.layer1Gain), Float(tune.layer2Gain), Float(tune.layer3Gain))
-        shape.activeSheets = tune.layerCount
         shape.offset = SIMD2<Float>(Float(tune.offsetX), Float(tune.offsetY))
         shape.zoom = Float(tune.zoom)
         shape.rollDegrees = Float(tune.roll)
@@ -704,11 +702,12 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             tune: SIMD4<Float>(Float(tune.backgroundBrightness), Float(tune.backgroundSaturation), 0.0, 0.0)
         )
 
-        // Camera & Projection matrices (matching PS3 `BACKGROUND.mnu FOVY` for particles;
-        // `spline.elf` pre-transforms `oldpos` into clip space directly for `lines1.vpo`)
-        let fovyRad = simd_clamp(params.fovyDegrees, 45.0, 120.0) * (.pi / 180.0)
-        let effectiveAspect = max(aspect, 16.0 / 9.0)
-        var projMatrix = Self.makePerspectiveMatrix(fovyRadians: fovyRad, aspect: effectiveAspect, nearZ: 0.1, farZ: 100.0)
+        // Camera & projection: the firmware draws the wave and the particles with one camera — eye at (0, 0, 2),
+        // 53° vertical FOV, near 0.1 (not `BACKGROUND.mnu FOVY`). `spline.elf` pre-transforms the wave into clip space,
+        // so the particles must use exactly the same aspect as `XMBSplineSimulator` to stay on the ribbon.
+        let fovyRad = XMBSplineSimulator.firmwareFovyDegrees * (.pi / 180.0)
+        let effectiveAspect = max(aspect, 0.3)
+        var projMatrix = Self.makePerspectiveMatrix(fovyRadians: fovyRad, aspect: effectiveAspect, nearZ: 0.1, farZ: 1000.0)
         // `waveShape.zoom` = focal-length zoom about the screen center (same factor as `XMBSplineSimulator`)
         let zoom = max(Float(tune.zoom), 0.1)
         if zoom != 1.0 {
@@ -826,7 +825,8 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 var ptUniforms = MetalParticleUniforms(
                     viewMatrix: viewMatrix,
                     viewProjMatrix: viewProj,
-                    spotPos: SIMD4<Float>(params.spotPos, 1.0),
+                    // `PARTICLES.mnu spot pos` is in the scene's space; the eye sits at (0, 0, 2) like for the wave
+                    spotPos: SIMD4<Float>(params.spotPos - SIMD3<Float>(0.0, 0.0, XMBSplineSimulator.eyeDistance), 1.0),
                     camPos: SIMD4<Float>(0, 0, 0, 1),
                     sizeParams: SIMD4<Float>(
                         params.sizeNear * pSizeMul,

@@ -63,6 +63,12 @@ public struct XMBColorRGB: Equatable, Hashable {
 
 // MARK: - Tuning Values
 
+/// Every fine-grained look parameter of the configurator.
+///
+/// Defaults = the bundled **OG XMB** look (`configs/OG XMB.osxmb`): the user-calibrated materials, glow, sparkles and
+/// background on top of the firmware-accurate wave. The motion & shape multipliers (`waveMotion` / `waveShape`) default to
+/// `1.0` / `0.0`, an exact identity of the PS3 firmware (`XMBSplineSimulator`). `engineIdentity` is the neutral look with
+/// every shader multiplier at `1.0`.
 public struct XMBTuning: Equatable {
     // Wave — motion
     public var waveSpeed: Double = 1.0
@@ -70,15 +76,10 @@ public struct XMBTuning: Equatable {
     public var clothInertia: Double = 1.0
     public var turbulence: Double = 1.0
 
-    // Wave — shape, layers & camera
+    // Wave — shape & camera (one firmware sheet of 19 lines)
     public var amplitude: Double = 1.0
     public var foldDepth: Double = 1.0
     public var ribbonWidth: Double = 1.0
-    public var layerCount: Int = 3
-    public var layerSpread: Double = 1.0
-    public var layer1Gain: Double = 1.0
-    public var layer2Gain: Double = 1.0
-    public var layer3Gain: Double = 1.0
     public var offsetX: Double = 0.0
     public var offsetY: Double = 0.0
     public var zoom: Double = 1.0
@@ -86,26 +87,26 @@ public struct XMBTuning: Equatable {
     public var pitch: Double = 0.0
 
     // Wave — material & light
-    public var waveIntensity: Double = 1.0
-    public var rimGlow: Double = 1.0
-    public var boundaryBrightness: Double = 1.0
-    public var boundaryWidth: Double = 1.0
-    public var depthFalloff: Double = 1.0
-    public var gloss: Double = 1.0
-    public var glossSharpness: Double = 1.0
-    public var satinSheen: Double = 1.0
-    public var bodyFill: Double = 1.0
-    public var selvedge: Double = 1.0
-    public var silkThreads: Double = 1.0
-    public var threadDensity: Double = 1.0
+    public var waveIntensity: Double = 0.76
+    public var rimGlow: Double = 1.01
+    public var boundaryBrightness: Double = 1.06
+    public var boundaryWidth: Double = 2.31
+    public var depthFalloff: Double = 0.0
+    public var gloss: Double = 3.0
+    public var glossSharpness: Double = 0.3
+    public var satinSheen: Double = 0.0
+    public var bodyFill: Double = 7.75
+    public var selvedge: Double = 1.5
+    public var silkThreads: Double = 0.0
+    public var threadDensity: Double = 0.25
 
     // Wave — edges, blur & halo
-    public var edgeSoftness: Double = 1.0
-    public var edgeAARadius: Double = 1.0
-    public var edgeAAStrength: Double = 1.0
-    public var waveBlur: Double = 1.0
-    public var waveHalo: Double = 1.0
-    public var waveHaloRadius: Double = 1.0
+    public var edgeSoftness: Double = 3.0
+    public var edgeAARadius: Double = 1.04
+    public var edgeAAStrength: Double = 1.24
+    public var waveBlur: Double = 0.0
+    public var waveHalo: Double = 1.34
+    public var waveHaloRadius: Double = 1.77
 
     // Wave — color
     public var waveColorMode: Int = 0            // 0 = adaptive PS3 tint, 1 = custom color
@@ -118,11 +119,11 @@ public struct XMBTuning: Equatable {
 
     // Glow & HDR
     public var hdrGlare: Bool = true
-    public var exposure: Double = 1.0
-    public var glareLevel: Double = 1.0
-    public var glareThreshold: Double = 1.0
-    public var waveBloom: Double = 1.0
-    public var waveBloomKnee: Double = 0.035
+    public var exposure: Double = 0.87
+    public var glareLevel: Double = 1.45
+    public var glareThreshold: Double = 1.38
+    public var waveBloom: Double = 1.23
+    public var waveBloomKnee: Double = 0.081
     public var bloomRadius: Double = 1.0
     public var chromaticSpread: Double = 1.0
     public var finalSmoothing: Double = 1.0
@@ -130,38 +131,38 @@ public struct XMBTuning: Equatable {
 
     // Sparkles — look
     public var particlesEnabled: Bool = true
-    public var particleDensity: Double = 1.0
-    public var particleSize: Double = 1.0
-    public var particleBrightness: Double = 1.0
-    public var glintStrength: Double = 1.0
-    public var glintSharpness: Double = 1.0
-    public var twinkleSpeed: Double = 1.0
-    public var twinkleDepth: Double = 1.0
-    public var particleGlow: Double = 1.0
+    public var particleDensity: Double = 1.57
+    public var particleSize: Double = 1.34
+    public var particleBrightness: Double = 0.36
+    public var glintStrength: Double = 0.92
+    public var glintSharpness: Double = 0.61
+    public var twinkleSpeed: Double = 0.19
+    public var twinkleDepth: Double = 1.76
+    public var particleGlow: Double = 0.83
     public var particleColorMode: Int = 0        // 0 = PS3 silver-pearl, 1 = follow waves, 2 = custom
     public var particleColor: XMBColorRGB = XMBColorRGB(r: 1.0, g: 0.86, b: 0.62)
-    public var particleColorStrength: Double = 1.0
-    public var iridescence: Double = 1.0
+    public var particleColorStrength: Double = 0.45
+    public var iridescence: Double = 0.43
     public var pointSoftness: Double = 1.0
     public var bokehAmount: Double = 1.0
     public var bigParticleShare: Double = 1.0
 
     // Sparkles — motion
-    public var particleTimeScale: Double = 1.0
-    public var particleLifetime: Double = 1.0
-    public var spinSpeed: Double = 1.0
-    public var emitSpeed: Double = 1.0
+    public var particleTimeScale: Double = 0.58
+    public var particleLifetime: Double = 0.69
+    public var spinSpeed: Double = 2.16
+    public var emitSpeed: Double = 0.68
     public var emitCone: Double = 1.0
-    public var spawnSpread: Double = 1.0
-    public var fallingShare: Double = 0.1739
-    public var brownian: Double = 1.0
+    public var spawnSpread: Double = 3.85
+    public var fallingShare: Double = 0.25
+    public var brownian: Double = 0.89
     public var flowCurrent: Double = 1.0
     public var gravity: Double = 1.0
-    public var airDrag: Double = 1.0
+    public var airDrag: Double = 1.71
 
     // Background
-    public var backgroundBrightness: Double = 1.0
-    public var backgroundSaturation: Double = 1.0
+    public var backgroundBrightness: Double = 0.7
+    public var backgroundSaturation: Double = 0.66
 
     public init() {}
 }
@@ -482,54 +483,35 @@ extension XMBTuning {
 
     private static let waveMotionSpecs: [XMBTuningSpec] = [
         num("waveMotion.speed", \.waveSpeed, .waveMotion, "Темп",
-            "Скорость волн", "Общий темп анимации волн. 1.00× — оригинальный медитативный темп PS3.",
+            "Скорость волн", "Темп часов прошивки: шаги ткани (60 в секунду) и время решётки FFD. 1.00× — точный темп PS3.",
             0.1...3.0),
         pick("waveMotion.ffdMode", \.ffdMode, .waveMotion, "Темп",
-             "Формула деформации (FFD)", "Шейдер свободной деформации из lines.qrc. «Как в пресете» — выбор PS3 (обычно FFD 1).",
+             "Решётка деформации (FFD)", "Программа ffd_shader из lines.qrc, которая двигает решётку 11×7×7. Все сцены PS3 используют FFD 1; FFD 0, 2 и 3 расшифрованы из микрокода как альтернативы.",
              [
-                XMBTuningChoice(-1, "preset", "Как в пресете PS3"),
-                XMBTuningChoice(0, "ffd0", "FFD 0 — Soliton Pulse"),
-                XMBTuningChoice(1, "ffd1", "FFD 1 — Classic XMB Silk"),
-                XMBTuningChoice(2, "ffd2", "FFD 2 — Harmonic Ribbon"),
-                XMBTuningChoice(3, "ffd3", "FFD 3 — Deep Calm")
+                XMBTuningChoice(-1, "preset", "Как в пресете PS3 (FFD 1)"),
+                XMBTuningChoice(0, "ffd0", "FFD 0 — рябь и наклон по ширине"),
+                XMBTuningChoice(1, "ffd1", "FFD 1 — классическая волна XMB"),
+                XMBTuningChoice(2, "ffd2", "FFD 2 — только бегущая волна"),
+                XMBTuningChoice(3, "ffd3", "FFD 3 — крупные складки по ширине")
              ]),
         num("waveMotion.inertia", \.clothInertia, .waveMotion, "Ткань",
-            "Инерция ткани", "Больше — ткань медленнее догоняет форму и скользит плавнее, меньше — отзывчивее и живее.",
+            "Инерция ткани", "Масса точек ткани (делит пружины, шум и натяжение): больше — тяжёлый шёлк движется медленнее и плавнее при той же форме. 1.00× — как в PS3.",
             0.4...2.5),
         num("waveMotion.turbulence", \.turbulence, .waveMotion, "Ткань",
-            "Турбулентность", "Мелкая рябь и подрагивание ткани (PERTURBATION). 0 — идеально гладкое скольжение.",
+            "Турбулентность", "Сила случайных толчков точек ткани (PERTURBATION из LINE1.mnu). 0 — без шума, 1.00× — как в PS3.",
             0.0...3.0)
     ]
 
     private static let waveShapeSpecs: [XMBTuningSpec] = [
         num("waveShape.amplitude", \.amplitude, .waveShape, "Форма",
-            "Амплитуда волн", "Высота вертикальных изгибов волны от FFD-деформации.",
+            "Амплитуда волн", "Высота бегущей волны решётки FFD: вертикальные изгибы и покачивание ленты. 1.00× — как в PS3.",
             0.0...2.5),
         num("waveShape.folds", \.foldDepth, .waveShape, "Форма",
-            "Глубина складок", "Насколько сильно лента закручивается и складывается сама в себя.",
+            "Глубина складок", "Размах закреплённого края ленты (END Y/Z): насколько сильно 19 линий закручиваются и складываются. 1.00× — как в PS3.",
             0.0...2.0),
         num("waveShape.width", \.ribbonWidth, .waveShape, "Форма",
-            "Ширина ленты", "Толщина шёлковой ленты по вертикали.",
+            "Ширина ленты", "Разброс 19 линий ленты по высоте и глубине. 1.00× — как в PS3.",
             0.4...2.0),
-        pick("waveShape.layers", \.layerCount, .waveShape, "Слои",
-             "Количество слоёв", "Сколько переплетённых шёлковых лент рисовать (в оригинале PS3 — 3).",
-             [
-                XMBTuningChoice(1, "1", "1 слой"),
-                XMBTuningChoice(2, "2", "2 слоя"),
-                XMBTuningChoice(3, "3", "3 слоя")
-             ]),
-        num("waveShape.spread", \.layerSpread, .waveShape, "Слои",
-            "Разнос слоёв", "Расстояние между лентами по высоте и глубине.",
-            0.0...4.0),
-        num("waveShape.layer1", \.layer1Gain, .waveShape, "Слои",
-            "Яркость слоя 1", "Основная широкая шёлковая лента.",
-            0.0...2.0, format: .percent),
-        num("waveShape.layer2", \.layer2Gain, .waveShape, "Слои",
-            "Яркость слоя 2", "Внутренняя встречная складка.",
-            0.0...2.0, format: .percent),
-        num("waveShape.layer3", \.layer3Gain, .waveShape, "Слои",
-            "Яркость слоя 3", "Дальняя тонкая вуаль.",
-            0.0...2.0, format: .percent),
         num("waveShape.offsetX", \.offsetX, .waveShape, "Положение и камера",
             "Сдвиг по горизонтали", "Смещает волну влево (−) или вправо (+).",
             -3.0...3.0, format: .signed(2)),
@@ -537,7 +519,7 @@ extension XMBTuning {
             "Сдвиг по вертикали", "Смещает волну вниз (−) или вверх (+).",
             -2.0...2.0, format: .signed(2)),
         num("waveShape.zoom", \.zoom, .waveShape, "Положение и камера",
-            "Масштаб (зум)", "Приближение камеры: больше — волна и блестки крупнее.",
+            "Масштаб (зум)", "Приближение камеры: больше — волна и блестки крупнее. 1.00× — камера PS3 (53°).",
             0.6...2.0),
         num("waveShape.roll", \.roll, .waveShape, "Положение и камера",
             "Поворот", "Поворачивает волну в плоскости экрана вокруг его центра.",
@@ -789,13 +771,72 @@ public struct XMBTuningPreset: Identifiable {
 }
 
 extension XMBTuning {
+    /// The neutral look: every shader / glow / sparkle multiplier at `1.0` (the configurator's pre-OG-XMB defaults).
+    /// The wave itself is the firmware port either way.
+    public static let engineIdentity: XMBTuning = {
+        var t = XMBTuning()
+        t.waveIntensity = 1.0
+        t.rimGlow = 1.0
+        t.boundaryBrightness = 1.0
+        t.boundaryWidth = 1.0
+        t.depthFalloff = 1.0
+        t.gloss = 1.0
+        t.glossSharpness = 1.0
+        t.satinSheen = 1.0
+        t.bodyFill = 1.0
+        t.selvedge = 1.0
+        t.silkThreads = 1.0
+        t.threadDensity = 1.0
+        t.edgeSoftness = 1.0
+        t.edgeAARadius = 1.0
+        t.edgeAAStrength = 1.0
+        t.waveBlur = 1.0
+        t.waveHalo = 1.0
+        t.waveHaloRadius = 1.0
+        t.exposure = 1.0
+        t.glareLevel = 1.0
+        t.glareThreshold = 1.0
+        t.waveBloom = 1.0
+        t.waveBloomKnee = 0.035
+        t.particleDensity = 1.0
+        t.particleSize = 1.0
+        t.particleBrightness = 1.0
+        t.glintStrength = 1.0
+        t.glintSharpness = 1.0
+        t.twinkleSpeed = 1.0
+        t.twinkleDepth = 1.0
+        t.particleGlow = 1.0
+        t.particleColorStrength = 1.0
+        t.iridescence = 1.0
+        t.particleTimeScale = 1.0
+        t.particleLifetime = 1.0
+        t.spinSpeed = 1.0
+        t.emitSpeed = 1.0
+        t.spawnSpread = 1.0
+        t.fallingShare = 0.1739
+        t.brownian = 1.0
+        t.airDrag = 1.0
+        t.backgroundBrightness = 1.0
+        t.backgroundSaturation = 1.0
+        return t
+    }()
+}
+
+extension XMBTuning {
     public static let builtInPresets: [XMBTuningPreset] = [
         XMBTuningPreset(
-            id: "ps3",
-            title: "PS3 Оригинал",
-            subtitle: "Эталонный вид 1:1 с консолью — все параметры по умолчанию.",
+            id: "ogxmb",
+            title: "OG XMB",
+            subtitle: "Вид по умолчанию: откалиброванные материалы, свечение и блестки поверх точной анимации волны из прошивки PS3.",
             symbol: "gamecontroller",
             make: { XMBTuning() }
+        ),
+        XMBTuningPreset(
+            id: "engine",
+            title: "Движок 1:1",
+            subtitle: "Шейдеры OSXMB без калибровки: все множители вида 1.00×, волна — как в прошивке PS3.",
+            symbol: "slider.horizontal.3",
+            make: { XMBTuning.engineIdentity }
         ),
         XMBTuningPreset(
             id: "softSilk",
@@ -803,7 +844,7 @@ extension XMBTuning {
             subtitle: "Больше размытия, ореола и bloom, мягкие широкие блики.",
             symbol: "cloud",
             make: {
-                var t = XMBTuning()
+                var t = XMBTuning.engineIdentity
                 t.waveBlur = 1.9
                 t.edgeSoftness = 1.5
                 t.waveHalo = 1.7
@@ -820,7 +861,7 @@ extension XMBTuning {
             subtitle: "Минимум размытия, яркие тонкие линии сгибов и острые блики.",
             symbol: "scribble.variable",
             make: {
-                var t = XMBTuning()
+                var t = XMBTuning.engineIdentity
                 t.waveBlur = 0.25
                 t.edgeSoftness = 0.7
                 t.waveHalo = 0.5
@@ -837,7 +878,7 @@ extension XMBTuning {
             subtitle: "Сильный глянец, атласный отлив и сияние кромки.",
             symbol: "drop.fill",
             make: {
-                var t = XMBTuning()
+                var t = XMBTuning.engineIdentity
                 t.gloss = 2.2
                 t.glossSharpness = 1.6
                 t.satinSheen = 1.4
@@ -854,7 +895,7 @@ extension XMBTuning {
             subtitle: "Вдвое больше блесток, яркие вспышки граней и радужные переливы.",
             symbol: "sparkles",
             make: {
-                var t = XMBTuning()
+                var t = XMBTuning.engineIdentity
                 t.particleDensity = 1.9
                 t.particleSize = 1.15
                 t.particleBrightness = 1.35
@@ -872,7 +913,7 @@ extension XMBTuning {
             subtitle: "Медленные пологие волны и редкие неспешные блестки.",
             symbol: "moon.zzz",
             make: {
-                var t = XMBTuning()
+                var t = XMBTuning.engineIdentity
                 t.waveSpeed = 0.55
                 t.amplitude = 0.7
                 t.foldDepth = 0.85
@@ -889,7 +930,7 @@ extension XMBTuning {
             subtitle: "Быстрые высокие волны, глубокие складки и вихрь блесток.",
             symbol: "hurricane",
             make: {
-                var t = XMBTuning()
+                var t = XMBTuning.engineIdentity
                 t.waveSpeed = 1.8
                 t.amplitude = 1.7
                 t.foldDepth = 1.4
@@ -907,7 +948,7 @@ extension XMBTuning {
             subtitle: "Розово-фиолетовые волны с сильным свечением на приглушённом фоне.",
             symbol: "bolt.fill",
             make: {
-                var t = XMBTuning()
+                var t = XMBTuning.engineIdentity
                 t.waveColorMode = 1
                 t.waveColor = XMBColorRGB(r: 1.0, g: 0.25, b: 0.85)
                 t.waveIntensity = 1.35
@@ -925,7 +966,7 @@ extension XMBTuning {
             subtitle: "Тёплые золотистые волны и янтарные блестки.",
             symbol: "crown",
             make: {
-                var t = XMBTuning()
+                var t = XMBTuning.engineIdentity
                 t.waveColorMode = 1
                 t.waveColor = XMBColorRGB(r: 1.0, g: 0.78, b: 0.38)
                 t.waveColorStrength = 0.9
@@ -943,7 +984,7 @@ extension XMBTuning {
             subtitle: "Тёмный приглушённый фон и россыпь мерцающих звёзд-блесток.",
             symbol: "moon.stars",
             make: {
-                var t = XMBTuning()
+                var t = XMBTuning.engineIdentity
                 t.backgroundBrightness = 0.35
                 t.backgroundSaturation = 0.7
                 t.waveIntensity = 0.9
@@ -957,11 +998,10 @@ extension XMBTuning {
         XMBTuningPreset(
             id: "minimal",
             title: "Минимализм",
-            subtitle: "Одна чистая лента без блесток, почти без нитей.",
+            subtitle: "Чистая лента без блесток, почти без нитей и ореола.",
             symbol: "minus",
             make: {
-                var t = XMBTuning()
-                t.layerCount = 1
+                var t = XMBTuning.engineIdentity
                 t.particlesEnabled = false
                 t.silkThreads = 0.3
                 t.waveHalo = 0.6

@@ -174,12 +174,12 @@ public struct XMBSettingsView: View {
                         .frame(width: 38, alignment: .trailing)
                 }
 
-                Picker("FFD-шейдер", selection: $settings.tuning.ffdMode) {
-                    Text("Как в пресете PS3").tag(-1)
-                    Text("FFD 0 — Soliton Pulse").tag(0)
-                    Text("FFD 1 — Classic XMB Silk").tag(1)
-                    Text("FFD 2 — Harmonic Ribbon").tag(2)
-                    Text("FFD 3 — Deep Calm").tag(3)
+                Picker("Решётка FFD", selection: $settings.tuning.ffdMode) {
+                    Text("Как в пресете PS3 (FFD 1)").tag(-1)
+                    Text("FFD 0 — рябь и наклон по ширине").tag(0)
+                    Text("FFD 1 — классическая волна XMB").tag(1)
+                    Text("FFD 2 — только бегущая волна").tag(2)
+                    Text("FFD 3 — крупные складки по ширине").tag(3)
                 }
                 .font(.caption)
                 .controlSize(.small)
@@ -189,7 +189,7 @@ public struct XMBSettingsView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .controlSize(.regular)
-                .help("Тонкая настройка более 80 параметров, готовые стили, экспорт и импорт конфигов (.osxmb)")
+                .help("Тонкая настройка 76 параметров, готовые стили, экспорт и импорт конфигов (.osxmb)")
             }
 
             Divider()

@@ -4,7 +4,7 @@ import SwiftUI
 // ============================================================================
 // OSXMB Configurator window: sidebar (styles + 9 parameter groups + search), auto-generated parameter rows
 // from the `XMBTuning.specs` registry (slider + numeric field + reset), background theme pane, style gallery,
-// personal config library, import / export / clipboard, A/B comparison with the PS3 reference.
+// personal config library, import / export / clipboard, A/B comparison with the default look (OG XMB).
 // Kept as many small views on purpose (fast Swift type-checking, see AGENTS.md §4.1).
 // ============================================================================
 
@@ -126,7 +126,7 @@ struct XMBConfigToolbar: View {
         HStack(spacing: 10) {
             Text("Название:")
                 .foregroundStyle(.secondary)
-            TextField("Мой вид OSXMB", text: $settings.tuningName)
+            TextField("OG XMB", text: $settings.tuningName)
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 140, maxWidth: 230)
                 .help("Имя вида — записывается в экспортируемый конфиг")
@@ -186,15 +186,15 @@ struct XMBConfigStatusBar: View {
     var body: some View {
         HStack(spacing: 10) {
             Toggle(isOn: $settings.isComparingToReference) {
-                Label("Сравнить с PS3", systemImage: "eye")
+                Label("Сравнить с OG XMB", systemImage: "eye")
             }
             .toggleStyle(.button)
-            .help("Временно показать эталонный вид PS3 (ваши настройки не теряются)")
+            .help("Временно показать вид по умолчанию — OG XMB (ваши настройки не теряются)")
 
             Button(action: { model.resetAll() }) {
                 Label("Сбросить всё", systemImage: "arrow.counterclockwise")
             }
-            .help("Вернуть все параметры к оригиналу PS3 (можно отменить)")
+            .help("Вернуть все параметры к умолчанию — OG XMB (можно отменить)")
 
             if let undoLabel = model.undoLabel {
                 Button(action: { model.undo() }) {
@@ -221,7 +221,7 @@ struct XMBConfigStatusBar: View {
     @ViewBuilder
     private var statusMessage: some View {
         if settings.isComparingToReference {
-            Label("Сейчас показан эталон PS3 — отожмите «Сравнить», чтобы вернуть свой вид", systemImage: "eye.fill")
+            Label("Сейчас показан вид по умолчанию (OG XMB) — отожмите «Сравнить», чтобы вернуть свой", systemImage: "eye.fill")
                 .font(.caption)
                 .foregroundStyle(.orange)
                 .lineLimit(2)
@@ -347,7 +347,7 @@ struct XMBGroupHeader: View {
 
     var body: some View {
         let modified = settings.tuning.modifiedCount(in: group)
-        let resetTitle: String = modified > 0 ? "Сбросить раздел (\(modified))" : "Раздел как в PS3"
+        let resetTitle: String = modified > 0 ? "Сбросить раздел (\(modified))" : "Раздел по умолчанию"
         return HStack(alignment: .top, spacing: 12) {
             Image(systemName: group.symbol)
                 .font(.system(size: 26, weight: .regular))
@@ -366,7 +366,7 @@ struct XMBGroupHeader: View {
                 Label(resetTitle, systemImage: "arrow.counterclockwise")
             }
             .disabled(modified == 0)
-            .help("Вернуть параметры этого раздела к оригиналу PS3")
+            .help("Вернуть параметры этого раздела к умолчанию (OG XMB)")
         }
     }
 }
@@ -457,7 +457,7 @@ struct XMBRowTitle: View {
     let modified: Bool
 
     var body: some View {
-        let hint: String = modified ? "Изменено относительно PS3" : "Как в PS3"
+        let hint: String = modified ? "Изменено относительно умолчания (OG XMB)" : "По умолчанию"
         return HStack(spacing: 6) {
             Circle()
                 .fill(modified ? Color.accentColor : Color.clear)
@@ -480,7 +480,7 @@ struct XMBResetButton: View {
         }
         .buttonStyle(.borderless)
         .disabled(!enabled)
-        .help("Сбросить к PS3: \(defaultText)")
+        .help("Сбросить к умолчанию: \(defaultText)")
     }
 }
 
@@ -573,10 +573,10 @@ struct XMBSliderRow: View {
                     .foregroundStyle(.tertiary)
                     .frame(width: 48, alignment: .leading)
             }
-            XMBHelpText(text: "\(spec.help)  PS3: \(format.string(defaultValue)).")
+            XMBHelpText(text: "\(spec.help)  По умолчанию: \(format.string(defaultValue)).")
         }
         .contextMenu {
-            Button("Сбросить «\(spec.title)» к PS3") { settings.tuning.reset(spec) }
+            Button("Сбросить «\(spec.title)» к умолчанию") { settings.tuning.reset(spec) }
             Button("Скопировать ключ конфига (\(spec.key))") { XMBClipboard.copy(spec.key) }
         }
     }
@@ -957,7 +957,7 @@ struct XMBFileFormatNote: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Конфиг — обычный JSON-файл .osxmb: разделы waveMotion, waveShape, waveMaterial, waveEdges, waveColor, particles, particleMotion, glow, background (+ theme). Цвета записываются как «#RRGGBB», варианты — словами («ffd1», «custom»).")
-                Text("При импорте недостающие параметры берутся из оригинала PS3, значения вне диапазона ограничиваются, неизвестные ключи пропускаются — о каждом таком случае сообщается внизу окна. Двойной щелчок по .osxmb в Finder тоже применяет конфиг.")
+                Text("При импорте недостающие параметры берутся из умолчания (OG XMB), значения вне диапазона ограничиваются, неизвестные ключи пропускаются — о каждом таком случае сообщается внизу окна. В конфигах версии 1 (OSXMB 1.1) параметры движения и формы старой волны пропускаются: волна теперь повторяет прошивку PS3. Двойной щелчок по .osxmb в Finder тоже применяет конфиг.")
             }
             .font(.caption)
             .foregroundStyle(.secondary)

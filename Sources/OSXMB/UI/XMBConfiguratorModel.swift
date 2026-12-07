@@ -155,13 +155,13 @@ public final class XMBConfiguratorModel: ObservableObject {
 
     public func resetAll() {
         guard settings.tuning.modifiedCount() > 0 else {
-            setStatus(.info, "Все параметры уже совпадают с оригиналом PS3.")
+            setStatus(.info, "Все параметры уже совпадают с умолчанием (OG XMB).")
             return
         }
         rememberForUndo("сброс всех параметров")
         settings.isComparingToReference = false
         settings.tuning = XMBTuning.defaults
-        setStatus(.success, "Все параметры сброшены к эталонному виду PS3.")
+        setStatus(.success, "Все параметры сброшены к умолчанию — OG XMB.")
     }
 
     public func resetGroup(_ group: XMBTuningGroup) {
@@ -171,7 +171,7 @@ public final class XMBConfiguratorModel: ObservableObject {
         var look = settings.tuning
         look.reset(group: group)
         settings.tuning = look
-        setStatus(.success, "Раздел «\(group.title)» сброшен к PS3 (параметров: \(count)).")
+        setStatus(.success, "Раздел «\(group.title)» сброшен к умолчанию (параметров: \(count)).")
     }
 
     // MARK: Export
@@ -259,10 +259,13 @@ public final class XMBConfiguratorModel: ObservableObject {
             details.append("ограничено диапазоном: \(key)")
         }
         for key in report.invalidKeys {
-            details.append("неверное значение (оставлено PS3): \(key)")
+            details.append("неверное значение (оставлено по умолчанию): \(key)")
         }
         for key in report.unknownKeys {
             details.append("неизвестный ключ пропущен: \(key)")
+        }
+        for key in report.legacyKeys {
+            details.append("движение/форма старой волны (конфиг v1) пропущены: \(key)")
         }
         let hasProblems = !report.clampedKeys.isEmpty || !report.invalidKeys.isEmpty || !report.unknownKeys.isEmpty
         let kind: StatusKind = (hasProblems || report.isNewerVersion) ? .warning : .success

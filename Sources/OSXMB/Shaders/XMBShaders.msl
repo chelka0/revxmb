@@ -527,15 +527,16 @@ fragment float4 wave_fragment(
     float sheenDelta = (smoothAbsEdotN - 0.145) / 0.120;
     float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * (0.140 * u.material2.y) * mix(0.93, 1.07, stripe);
 
-    // (`waveMaterial.depthFalloff` = `material.z` scales the distance exponent; 0 = no depth dimming)
-    float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55 * u.material.z);
+    // (`waveMaterial.depthFalloff` = `material.z` scales the distance exponent; 0 = no depth dimming;
+    //  centred on the firmware ribbon's median eye-space depth, 8.6)
+    float falloffFac = pow(max(viewDist / 8.6, 0.15), -0.55 * u.material.z);
 
     // Smooth outer ribbon selvedge accent (`u = in.tex0.x` in `[0..1]`), broadened slightly (`0.105`) for silky smoothness:
     float symRibV = 1.0 - abs(2.0 * in.tex0.x - 1.0); // 0 at v=0,1 -> 1 at center
     float selvedgeDelta = (symRibV - 0.21) / 0.105;
     float ribbonBorderAccent = exp2(-selvedgeDelta * selvedgeDelta * 1.4427) * (0.052 * u.material2.w) * (0.35 + 0.65 * oneMinusCos);
 
-    // `oldcrd.y` = edge fade × per-layer radiance weight (`0.78 / 0.56 / 0.44` × `waveShape.layerN` gains, can exceed 1)
+    // `oldcrd.y` = firmware edge fade × sheet radiance (one folding sheet, see `XMBSplineSimulator.sheetRadiance`)
     float vEdge = max(in.tex1.w, 0.0) * silhouetteFeather;
 
     // Exact `lines1.fpo` (`10@0e0..12@110`) balance with smooth glossy highlights:
