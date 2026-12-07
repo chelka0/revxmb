@@ -24,6 +24,8 @@ jobs:
 
       - name: Compile Universal2 Binary (arm64 + x86_64) & Build OSXMB.app
         id: build
+        env:
+          OSXMB_STRICT_METAL: "1"
         run: |
           set -o pipefail
           ./scripts/build_app.sh --universal 2>&1 | tee build.log

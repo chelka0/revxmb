@@ -52,14 +52,25 @@ chmod +x "$MACOS_DIR/$APP_NAME"
 cp -R "$ROOT_DIR/Sources/OSXMB/Resources" "$RESOURCES_DIR/Resources"
 cp "$ROOT_DIR/Sources/OSXMB/Shaders/XMBShaders.msl" "$RESOURCES_DIR/XMBShaders.msl"
 
-# Optional: precompile Metal shader library into default.metallib if Metal toolchain is installed
+# Optional: precompile Metal shader library into default.metallib if Metal toolchain is installed.
+# Set OSXMB_STRICT_METAL=1 (CI does) to turn a shader compile error into a hard build failure instead of
+# silently falling back to runtime compilation of a broken XMBShaders.msl.
+STRICT_METAL="${OSXMB_STRICT_METAL:-0}"
 if xcrun -sdk macosx metal -v >/dev/null 2>&1; then
     echo "==> Precompiling XMBShaders.msl -> default.metallib..."
     TMP_AIR="$(mktemp -t xmb_shaders).air"
     if xcrun -sdk macosx metal -x metal -c "$ROOT_DIR/Sources/OSXMB/Shaders/XMBShaders.msl" -o "$TMP_AIR" && \
        xcrun -sdk macosx metallib "$TMP_AIR" -o "$RESOURCES_DIR/default.metallib"; then
         echo "    Precompiled default.metallib successfully."
+        if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+            echo "::notice title=Metal shaders::XMBShaders.msl compiled with the Metal toolchain -> default.metallib"
+        fi
     else
+        rm -f "$TMP_AIR"
+        if [[ "$STRICT_METAL" == "1" ]]; then
+            echo "ERROR: XMBShaders.msl failed to compile with the Metal toolchain (OSXMB_STRICT_METAL=1)." >&2
+            exit 1
+        fi
         echo "    Metal precompilation skipped (will compile XMBShaders.msl at runtime)."
     fi
     rm -f "$TMP_AIR"

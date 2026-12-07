@@ -57,7 +57,14 @@ private struct MetalPostUniforms {
     var gaussianRad: SIMD4<Float> // xyz = R/G/B blur radii, w = ditherStrength
     var time: Float
     var glareEnabled: Int32
-    var pad: SIMD2<Float>
+    var waveGlow: SIMD2<Float> // x = soft knee, y = gain of the wave-focused silk bloom (glare extract only)
+}
+
+/// Matches `BlurKernelUniforms` in `XMBShaders.msl` (144 bytes): ripple-free chromatic Gaussian glare kernel.
+private struct MetalBlurKernel {
+    var centerWeight: SIMD4<Float>
+    var tapWeights: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+                     SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
 }
 
 // MARK: - Shared GPU Core (Textures + Compiled Pipelines + Simulation State)
@@ -800,8 +807,9 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             let bloomH = Float(pingTex.height)
 
             // 2A. Bright Pass Extraction -> pingTex
-            // Slightly lowered threshold (`* 0.80`, capped at `0.58`) + slightly wider Gaussian radius (`* 1.14`)
-            // so luminous wave crests & boundaries catch a gentle, silky PS3 HDR bloom halo!
+            // Background bright pass keeps the gentle threshold (`* 0.80`, capped at `0.58`) so bright backgrounds
+            // are not hazed, while a wave-focused silk glow (`hdrScene - bgScene`, soft knee `0.035`, gain `0.55`)
+            // gives luminous crests & boundaries a little more PS3 HDR bloom (`еще немного bloom`).
             var extractPost = MetalPostUniforms(
                 texelSize: SIMD2<Float>(1.0 / bloomW, 1.0 / bloomH),
                 blurDir: .zero,
@@ -809,11 +817,15 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 whiteSqrRcp: whiteSqrRcp,
                 glareLevel: min(params.glareLevel, 2.5),
                 glareThresh: min(params.glareThresh * 0.80, 0.58),
-                gaussianRad: SIMD4<Float>(params.gaussianRad * 1.14, 1.5 / 255.0),
+                gaussianRad: SIMD4<Float>(params.gaussianRad, 1.5 / 255.0),
                 time: core.accumulatedTime,
                 glareEnabled: 1,
-                pad: .zero
+                waveGlow: SIMD2<Float>(0.035, 0.55)
             )
+
+            // Ripple-free chromatic Gaussian (`sigma = 3.5 × GAUSSIAN RAD R/G/B` half-res texels, ~15% wider and
+            // much smoother than the former sparse 9-tap kernel at `rad * 1.14`)
+            var glareKernel = Self.makeChromaticGlareKernel(radii: params.gaussianRad)
 
             let pExtract = MTLRenderPassDescriptor()
             pExtract.colorAttachments[0].texture = pingTex
@@ -824,6 +836,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
                 enc.setFragmentBytes(&extractPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
                 enc.setFragmentTexture(hdrTex, index: 0)
+                enc.setFragmentTexture(bgTex, index: 1)
                 enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 enc.endEncoding()
@@ -839,6 +852,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setRenderPipelineState(core.gaussianBlurPipeline)
                 enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
                 enc.setFragmentBytes(&extractPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
+                enc.setFragmentBytes(&glareKernel, length: MemoryLayout<MetalBlurKernel>.stride, index: 1)
                 enc.setFragmentTexture(pingTex, index: 0)
                 enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -855,6 +869,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setRenderPipelineState(core.gaussianBlurPipeline)
                 enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
                 enc.setFragmentBytes(&extractPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
+                enc.setFragmentBytes(&glareKernel, length: MemoryLayout<MetalBlurKernel>.stride, index: 1)
                 enc.setFragmentTexture(pongTex, index: 0)
                 enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -870,12 +885,12 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             blurDir: .zero,
             exposure: min(params.exposure * brightnessMul, 2.2),
             whiteSqrRcp: whiteSqrRcp,
-            glareLevel: min(params.glareLevel, 2.2) * 0.72,
+            glareLevel: min(params.glareLevel, 2.2) * 0.76,
             glareThresh: params.glareThresh * 0.80,
-            gaussianRad: SIMD4<Float>(params.gaussianRad * 1.14, 1.5 / 255.0),
+            gaussianRad: SIMD4<Float>(params.gaussianRad, 1.5 / 255.0),
             time: core.accumulatedTime,
             glareEnabled: bloomEnabled ? 1 : 0,
-            pad: .zero
+            waveGlow: .zero
         )
 
         if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: finalPassDesc) {
@@ -893,6 +908,55 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
 
         cmdBuf.present(drawable)
         cmdBuf.commit()
+    }
+
+    // MARK: - Chromatic HDR Glare Kernel
+
+    /// Builds the ripple-free chromatic Gaussian used by `gaussian_blur_fragment`.
+    /// Discrete per-channel Gaussian over texels `0...16` (`sigma = 3.5 × HDR.mnu GAUSSIAN RAD R/G/B`, clamped to
+    /// `0.75...6.2` half-res texels so the 17-tap support always covers ≥ 2.5 sigma); texel pairs `(2k+1, 2k+2)` share
+    /// one bilinear tap at `±(2k + 1.5)` texels, so the weight of each tap is the sum of both texel weights.
+    private static func makeChromaticGlareKernel(radii: SIMD3<Float>) -> MetalBlurKernel {
+        let tapPairs: Int = 8
+
+        // Short, explicitly typed SIMD steps (keeps the Swift type-checker fast, see AGENTS.md §4.1)
+        let scaledRadii: SIMD3<Float> = radii * Float(3.5)
+        let sigmaLow: SIMD3<Float> = pointwiseMax(scaledRadii, SIMD3<Float>(repeating: 0.75))
+        let sigma: SIMD3<Float> = pointwiseMin(sigmaLow, SIMD3<Float>(repeating: 6.2))
+        let sigmaSq: SIMD3<Float> = sigma * sigma
+        let twoSigmaSq: SIMD3<Float> = sigmaSq * Float(2.0)
+        let invTwoSigmaSq: SIMD3<Float> = SIMD3<Float>(repeating: 1.0) / twoSigmaSq
+
+        func texelWeight(_ n: Int) -> SIMD3<Float> {
+            let negDistSq: Float = -Float(n * n)
+            let d: SIMD3<Float> = invTwoSigmaSq * negDistSq
+            return SIMD3<Float>(expf(d.x), expf(d.y), expf(d.z))
+        }
+
+        let center: SIMD3<Float> = texelWeight(0)
+        var pairWeights: [SIMD3<Float>] = []
+        pairWeights.reserveCapacity(tapPairs)
+        var norm: SIMD3<Float> = center
+        for k in 0..<tapPairs {
+            let wOdd: SIMD3<Float> = texelWeight(2 * k + 1)
+            let wEven: SIMD3<Float> = texelWeight(2 * k + 2)
+            let pairWeight: SIMD3<Float> = wOdd + wEven
+            pairWeights.append(pairWeight)
+            let mirrored: SIMD3<Float> = pairWeight * Float(2.0)
+            norm += mirrored
+        }
+
+        let finalNorm: SIMD3<Float> = norm
+        func tap(_ k: Int) -> SIMD4<Float> {
+            let normalized: SIMD3<Float> = pairWeights[k] / finalNorm
+            return SIMD4<Float>(normalized, 0.0)
+        }
+
+        let centerNormalized: SIMD3<Float> = center / finalNorm
+        return MetalBlurKernel(
+            centerWeight: SIMD4<Float>(centerNormalized, 0.0),
+            tapWeights: (tap(0), tap(1), tap(2), tap(3), tap(4), tap(5), tap(6), tap(7))
+        )
     }
 
     // MARK: - Matrix Utilities (Right-Handed Camera Looking Down -Z, Metal NDC Z in [0, 1])

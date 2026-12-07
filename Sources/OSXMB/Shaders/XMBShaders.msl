@@ -82,7 +82,15 @@ struct PostUniforms {
     float4 gaussianRad;     // xyz = R/G/B blur radii, w = ditherStrength
     float time;
     int glareEnabled;
-    float2 pad;
+    float2 waveGlow;        // x = soft knee, y = gain of the wave-focused silk bloom (glare extract pass only)
+};
+
+// Ripple-free chromatic Gaussian kernel for the HDR glare blur (precomputed per frame on the CPU):
+// texel pairs `(2k+1, 2k+2)` share ONE bilinear tap at `±(2k + 1.5)` texels for all RGB channels at once,
+// and each channel is weighted by its own discrete Gaussian (`sigma = 3.5 × HDR.mnu GAUSSIAN RAD R/G/B`).
+struct BlurKernelUniforms {
+    float4 centerWeight;    // rgb = per-channel weight of the center texel
+    float4 tapWeights[8];   // rgb = per-channel weight of the shared tap pair at ±(2k + 1.5) texels
 };
 
 // ----------------------------------------------------------------------------
@@ -498,20 +506,20 @@ fragment float4 wave_only_composite_fragment(
     texture2d<float> bgTex [[texture(1)]],
     sampler linearClamp [[sampler(0)]]
 ) {
-    // Directional / Edge-Aware Anti-Aliasing + Subtle PS3 `LinesEdge.fpo` Cushion:
-    // - Keeps interior glossy reflections crisp and un-muddied (reduced global blur!),
+    // Directional / Edge-Aware Anti-Aliasing + Soft Silk Blur Veil + PS3 `LinesEdge.fpo` Cushion:
     // - Detects silhouette & fold-edge luminance gradients `(gradX, gradY)` and applies sub-pixel tangent
-    //   anti-aliasing right along the wave contour + a gentle soft halo only on outer edges!
+    //   anti-aliasing right along the wave contour,
+    // - Adds a gentle isotropic silk blur veil (`немного размытия волн`), slightly stronger on the contours,
+    // - Adds a soft luminous micro-bloom halo around bright crests (`еще немного bloom`).
     float2 texDims = float2(waveAccumTex.get_width(), waveAccumTex.get_height());
     float2 px = 1.0 / max(texDims, float2(1.0));
     float resScale = clamp(texDims.y / 1080.0, 1.0, 2.1);
 
-    // Cushioned sub-pixel radii (`1.10 / 2.25`) + smooth micro-bloom halo (`r3 = 3.8 * resScale`):
-    // Gives the waves noticeably greater smoothness (`большая гладкость`) and a gentle touch of soft silk bloom
-    // (`чуточку bloom`) while preserving clean contour boundaries!
-    float2 r1 = px * (1.10 * resScale);
-    float2 r2 = px * (2.25 * resScale);
-    float2 r3 = px * (3.85 * resScale);
+    // Slightly widened sub-pixel radii (`1.30 / 2.70 px`, was `1.10 / 2.25`) + wider micro-bloom ring
+    // (`r3 = 4.50 px`, was `3.85`), all scaled with the display resolution:
+    float2 r1 = px * (1.30 * resScale);
+    float2 r2 = px * (2.70 * resScale);
+    float2 r3 = px * (4.50 * resScale);
 
     float2 c0 = waveAccumTex.sample(linearClamp, in.uv).rg;
 
@@ -539,8 +547,8 @@ fragment float4 wave_only_composite_fragment(
     // Tangent runs strictly ALONG the wave border (smoothing any staircase jaggies without blurring across the rim!)
     float2 tangentDir = float2(-nrmDir.y, nrmDir.x);
 
-    float2 tanStep1 = tangentDir * px * (1.30 * resScale);
-    float2 tanStep2 = tangentDir * px * (2.65 * resScale);
+    float2 tanStep1 = tangentDir * px * (1.50 * resScale);
+    float2 tanStep2 = tangentDir * px * (3.05 * resScale);
     float2 tP1 = waveAccumTex.sample(linearClamp, in.uv + tanStep1).rg;
     float2 tN1 = waveAccumTex.sample(linearClamp, in.uv - tanStep1).rg;
     float2 tP2 = waveAccumTex.sample(linearClamp, in.uv + tanStep2).rg;
@@ -549,13 +557,21 @@ fragment float4 wave_only_composite_fragment(
     // 5-tap tangent-aligned anti-aliased signal (creamy smooth along the silk curve!)
     float2 tangentAA = c0 * 0.38 + (tP1 + tN1) * 0.22 + (tP2 + tN2) * 0.09;
 
-    // Smooth PS3 `LinesEdge.fpo` tent cushion + wide 8-tap soft wave halo (`microBloom`)
+    // Smooth PS3 `LinesEdge.fpo` tent cushion: isotropic 8-tap ring at `r2` (4 cardinal + 4 diagonal)
     float2 outerRing =
         waveAccumTex.sample(linearClamp, in.uv + float2( r2.x,  0.0)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2(-r2.x,  0.0)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0,  r2.y)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0, -r2.y)).rg;
 
+    float2 r2d = r2 * 0.70710678;
+    float2 outerDiag =
+        waveAccumTex.sample(linearClamp, in.uv + float2( r2d.x,  r2d.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2(-r2d.x,  r2d.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2( r2d.x, -r2d.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2(-r2d.x, -r2d.y)).rg;
+
+    // Wide 8-tap soft wave halo ring at `r3` (normalized average, feeds both the blur veil & micro-bloom)
     float2 r3d = r3 * 0.70710678;
     float2 bloomRing =
         (waveAccumTex.sample(linearClamp, in.uv + float2( r3.x,  0.0)).rg +
@@ -567,14 +583,27 @@ fragment float4 wave_only_composite_fragment(
          waveAccumTex.sample(linearClamp, in.uv + float2( r3d.x, -r3d.y)).rg +
          waveAccumTex.sample(linearClamp, in.uv + float2(-r3d.x, -r3d.y)).rg) * 0.11;
 
-    float2 smoothTent = c0 * 0.38 + (cE + cW + cS + cN) * 0.10 + (cSE + cSW + cNE + cNW) * 0.055;
-    float2 crispBase = mix(c0, smoothTent, 0.68);
-    float2 edgeCushion = tangentAA * 0.64 + ((cE + cW + cS + cN) * 0.14 + outerRing * 0.11) * 0.36;
+    // Normalized ring averages (cardinal `0.135`, diagonal `0.115` per tap -> weights sum to 1.0)
+    float2 ring1Avg = (cE + cW + cS + cN) * 0.135 + (cSE + cSW + cNE + cNW) * 0.115;
+    float2 ring2Avg = outerRing * 0.135 + outerDiag * 0.115;
 
-    float edgeFactor = smoothstep(0.004, 0.085, gradLen);
-    // Add a delicate touch of luminous wave micro-bloom (`+ 0.105 * max(bloomRing - 0.05, 0)`) around bright crests!
-    float2 softWaveBloom = max(bloomRing - float2(0.045, 0.025), 0.0) * float2(0.095, 0.125);
-    float2 w = max(mix(crispBase, edgeCushion, edgeFactor * 0.90) + softWaveBloom, 0.0);
+    float2 smoothTent = c0 * 0.38 + (cE + cW + cS + cN) * 0.10 + (cSE + cSW + cNE + cNW) * 0.055;
+    float2 crispBase = mix(c0, smoothTent, 0.76);
+    float2 edgeCushion = tangentAA * 0.60 + (ring1Avg * 0.56 + ring2Avg * 0.44) * 0.40;
+
+    float edgeFactor = smoothstep(0.0035, 0.080, gradLen);
+
+    // Soft silk blur veil (`немного размытия волн`): normalized 4-ring Gaussian-like kernel
+    // (sigma ≈ 1.7 px × resScale), blended 12% into the interior and 20% onto contours, so the wave body and its
+    // boundaries read a touch softer / dreamier while glossy highlights keep their shape.
+    float2 silkSoftBlur = c0 * 0.20 + ring1Avg * 0.36 + ring2Avg * 0.28 + bloomRing * 0.16;
+    float softBlurMix = 0.12 + 0.08 * edgeFactor;
+
+    // Stronger luminous wave micro-bloom (`еще немного bloom`): lower knee + ~40% more halo gain around crests
+    float2 softWaveBloom = max(bloomRing - float2(0.036, 0.018), 0.0) * float2(0.135, 0.175);
+
+    float2 waveBase = mix(crispBase, edgeCushion, edgeFactor * 0.94);
+    float2 w = max(mix(waveBase, silkSoftBlur, softBlurMix) + softWaveBloom, 0.0);
 
     // Sample the rendered background (`bgTex`) both locally and smoothly across the horizon so the translucent
     // silk-glass wave inherits a pastel/medium-tinted version of the background hue:
@@ -759,42 +788,45 @@ fragment float4 glare_extract_fragment(
     FullscreenVarying in [[stage_in]],
     constant PostUniforms &p [[buffer(0)]],
     texture2d<float> hdrScene [[texture(0)]],
+    texture2d<float> bgScene [[texture(1)]],
     sampler linearClamp [[sampler(0)]]
 ) {
     // Exact GlareSourceMRT.fpo: pre-tonemap bright pass extraction
     float3 c = hdrScene.sample(linearClamp, in.uv).rgb * p.exposure;
     float3 tonemapped = (c * (1.0 + c * p.whiteSqrRcp)) / (1.0 + c);
     float3 bright = max(tonemapped - p.glareThresh, 0.0);
-    return float4(bright, 1.0);
+
+    // Wave-focused silk bloom (`еще немного bloom`): isolate the additive wave + glint light that sits on top of
+    // the background (`hdrScene - bgScene`) and feed a soft-kneed share of it into the glare chain, so silk crests
+    // and luminous boundaries get a gentle halo even on dark backgrounds — without hazing bright backgrounds
+    // (the background-only bright pass above keeps its original PS3 threshold & level).
+    float3 bgLight = bgScene.sample(linearClamp, in.uv).rgb * p.exposure;
+    float3 waveLight = max(c - bgLight, 0.0);
+    float3 waveSoft = waveLight / (1.0 + waveLight);
+    float3 silkGlow = max(waveSoft - p.waveGlow.x, 0.0) * p.waveGlow.y;
+
+    return float4(bright + silkGlow, 1.0);
 }
 
 fragment float4 gaussian_blur_fragment(
     FullscreenVarying in [[stage_in]],
     constant PostUniforms &p [[buffer(0)]],
+    constant BlurKernelUniforms &k [[buffer(1)]],
     texture2d<float> srcTex [[texture(0)]],
     sampler linearClamp [[sampler(0)]]
 ) {
     // Per-channel RGB chromatic dispersion radii from HDR.mnu:
     // GAUSSIAN RAD R=1.23888, G=1.43176, B=1.55787 (creates PS3's soft blue-fringed glow!)
-    const float weights[5] = { 0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216 };
-    const float offsets[5] = { 0.0, 1.3846154, 3.2307692, 5.0769231, 6.9230769 };
+    // Dense 17-tap separable Gaussian: every tap integrates two adjacent texels for all RGB channels at once
+    // (per-channel weights precomputed on the CPU), so thin bright wave lines bloom into a smooth, silky halo
+    // with NO comb-like ghost lines or colored fringe ripples (the former sparse 9-tap kernel skipped texels).
+    float2 stepUV = p.texelSize * p.blurDir;
+    float3 acc = srcTex.sample(linearClamp, in.uv).rgb * k.centerWeight.rgb;
 
-    float3 acc = srcTex.sample(linearClamp, in.uv).rgb * weights[0];
-    float2 baseStep = p.texelSize * p.blurDir;
-
-    for (int i = 1; i < 5; ++i) {
-        float2 offR = baseStep * (offsets[i] * p.gaussianRad.r);
-        float2 offG = baseStep * (offsets[i] * p.gaussianRad.g);
-        float2 offB = baseStep * (offsets[i] * p.gaussianRad.b);
-
-        float rPos = srcTex.sample(linearClamp, in.uv + offR).r;
-        float rNeg = srcTex.sample(linearClamp, in.uv - offR).r;
-        float gPos = srcTex.sample(linearClamp, in.uv + offG).g;
-        float gNeg = srcTex.sample(linearClamp, in.uv - offG).g;
-        float bPos = srcTex.sample(linearClamp, in.uv + offB).b;
-        float bNeg = srcTex.sample(linearClamp, in.uv - offB).b;
-
-        acc += float3(rPos + rNeg, gPos + gNeg, bPos + bNeg) * weights[i];
+    for (int i = 0; i < 8; ++i) {
+        float2 off = stepUV * (2.0 * float(i) + 1.5);
+        float3 pairSum = srcTex.sample(linearClamp, in.uv + off).rgb + srcTex.sample(linearClamp, in.uv - off).rgb;
+        acc += pairSum * k.tapWeights[i].rgb;
     }
 
     return float4(acc, 1.0);
