@@ -252,8 +252,8 @@ public final class XMBSharedGPUCore {
         self.pointTex = loadTex("textures/particles/point.png")
 
         // Initialize Spline & Particle simulators + triple-buffered dynamic Metal buffers
-        // Higher longitudinal & cross-ribbon tessellation (`448 × 192` per layer) makes silhouette arcs ultra-smooth!
-        self.splineSim = XMBSplineSimulator(numU: 448, numV: 192)
+        // Ultra-dense longitudinal & cross-ribbon tessellation (`512 × 208` per layer) makes silhouette arcs liquid-smooth!
+        self.splineSim = XMBSplineSimulator(numU: 512, numV: 208)
         self.particleSim = XMBParticleSystem(maxParticles: 960)
 
         let idxBytes = splineSim.indices.count * MemoryLayout<UInt32>.stride
@@ -800,14 +800,16 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             let bloomH = Float(pingTex.height)
 
             // 2A. Bright Pass Extraction -> pingTex
+            // Slightly lowered threshold (`* 0.80`, capped at `0.58`) + slightly wider Gaussian radius (`* 1.14`)
+            // so luminous wave crests & boundaries catch a gentle, silky PS3 HDR bloom halo!
             var extractPost = MetalPostUniforms(
                 texelSize: SIMD2<Float>(1.0 / bloomW, 1.0 / bloomH),
                 blurDir: .zero,
                 exposure: min(params.exposure * brightnessMul, 2.2),
                 whiteSqrRcp: whiteSqrRcp,
                 glareLevel: min(params.glareLevel, 2.5),
-                glareThresh: min(params.glareThresh, 1.2),
-                gaussianRad: SIMD4<Float>(params.gaussianRad, 1.5 / 255.0),
+                glareThresh: min(params.glareThresh * 0.80, 0.58),
+                gaussianRad: SIMD4<Float>(params.gaussianRad * 1.14, 1.5 / 255.0),
                 time: core.accumulatedTime,
                 glareEnabled: 1,
                 pad: .zero
@@ -868,9 +870,9 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             blurDir: .zero,
             exposure: min(params.exposure * brightnessMul, 2.2),
             whiteSqrRcp: whiteSqrRcp,
-            glareLevel: min(params.glareLevel, 2.2) * 0.55,
-            glareThresh: params.glareThresh,
-            gaussianRad: SIMD4<Float>(params.gaussianRad, 1.5 / 255.0),
+            glareLevel: min(params.glareLevel, 2.2) * 0.72,
+            glareThresh: params.glareThresh * 0.80,
+            gaussianRad: SIMD4<Float>(params.gaussianRad * 1.14, 1.5 / 255.0),
             time: core.accumulatedTime,
             glareEnabled: bloomEnabled ? 1 : 0,
             pad: .zero

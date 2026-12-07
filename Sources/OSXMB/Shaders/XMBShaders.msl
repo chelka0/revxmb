@@ -379,65 +379,62 @@ fragment float4 wave_fragment(
     float viewDist = posLenSq * invPosLen;
     float atten = (abs(dot(E, in.viewNrm3)) * invPosLen) * u.mipmapBias;
 
-    // Screen-space geometric / specular anti-aliasing + silky PS3 wave boundaries (`V3RgRMIkKRU`, `NDxCEV2fj-g`):
-    // Preserves clearly visible, gliding silk boundaries (`виднеющиеся границы волн`) while keeping sub-pixel
-    // anti-aliased edges (`[[sample_perspective]]` 8x SSAA + derivative feather) completely free of jaggies!
+    // Screen-space geometric / specular anti-aliasing + ultra-smooth silky PS3 wave boundaries:
+    // Softer hyperbolic floor (`0.00032`) + wider derivative feather (`aaWidth`) make every fold crest
+    // and ribbon boundary look liquid-smooth (`большая гладкость`) while keeping boundaries gracefully readable!
     float dEdotN = length(float2(dfdx(signedEdotN), dfdy(signedEdotN)));
     float3 dNdx = dfdx(N);
     float3 dNdy = dfdy(N);
     float nrmRough = sqrt(max(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.0));
-    float aaWidth = clamp(dEdotN * 0.65 + nrmRough * 0.28, 0.010, 0.088);
+    float aaWidth = clamp(dEdotN * 0.78 + nrmRough * 0.34, 0.014, 0.105);
 
-    // Hyperbolic smoothing `sqrt(x^2 + sigma^2)`: smaller floor (`0.00018`) keeps grazing silk fold boundaries
-    // crisp and readable (`V3RgRMIkKRU`) instead of washing them out into a thick mushy band!
-    float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.42 + 0.00018);
+    // Smooth hyperbolic `sqrt(x^2 + sigma^2)`: cushioned floor (`0.00032`) eliminates any harsh pinch
+    // at grazing folds (`signedEdotN == 0`), giving the silk surface a plush, velvety smoothness!
+    float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.50 + 0.00032);
 
-    // Sub-pixel silhouette coverage AA right at the zero-crossing (`absEdotN -> 0`) so grazing boundaries
-    // stay bright & distinct while sub-pixel stair-stepping is eliminated!
-    float edgePixelWidth = max(dEdotN * 1.15, 0.014);
-    float silhouetteFeather = smoothstep(0.0, 0.022 + edgePixelWidth * 0.65, absEdotN);
+    // Dual-stage sub-pixel silhouette coverage AA right at `absEdotN -> 0` for butter-smooth edges!
+    float edgePixelWidth = max(dEdotN * 1.35, 0.020);
+    float silhouetteFeather = smoothstep(0.0, 0.036 + edgePixelWidth * 0.80, absEdotN);
+    silhouetteFeather *= smoothstep(0.0, 0.018 + edgePixelWidth * 0.50, absEdotN);
 
     // Anti-aliased longitudinal 408-thread silk micro-fibers (`freslutstripes.png`, `_Spacing = 407.658`,
-    // verified in `lines1.fpo` `02@030..12@110`): gives the wave its gliding woven-silk shimmer (`скользящая шелковость`)!
+    // verified in `lines1.fpo` `02@030..12@110`): refined satin amplitude (`0.36`) so the surface feels
+    // smoother and more fluid (`большая гладкость`) without coarse thread grain!
     float rawCoord = in.tex0.x * u.spacing;
     float fracStripe = fract(rawCoord);
     float uStripe = (u.thinness < 0.999)
         ? saturate((fracStripe - u.thinness) / max(1.0 - u.thinness, 1e-4))
         : fracStripe;
     float pxFreq = length(float2(dfdx(rawCoord), dfdy(rawCoord)));
-    float mipFade = exp(-1.65 * pxFreq * pxFreq);
-    float attenFade = saturate((atten - 0.04) / 0.38);
+    float mipFade = exp(-1.85 * pxFreq * pxFreq);
+    float attenFade = saturate((atten - 0.04) / 0.42);
     float stripeLut = stripesTex.sample(linearRepeat, float2(uStripe, 0.5)).r;
-    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.52);
+    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.36);
 
     // 5-tap filtered sample of authentic PS3 `SHADER = 1` LUT (`freslut1.png`, 512x1, verified in `lines1.fpo` `06@090`):
-    // - `fl.r` peaks sharply at `u = 0.055..0.063` (the signature PS3 bright inner silk boundary line!)
-    // - `fl.b` is maximum (`255`) at `u = 0.0` and glides smoothly down across `u = 0.0..0.28` (velvety silk veil falloff!)
-    float lutCoord = saturate(smoothAbsEdotN * 0.88);
-    float lutSpread = clamp(aaWidth * 0.34 + 0.0045, 0.005, 0.036);
+    // Slightly wider `lutSpread` cushions the `fl.r` boundary peak into a creamy, smooth silk rim!
+    float lutCoord = saturate(smoothAbsEdotN * 0.84);
+    float lutSpread = clamp(aaWidth * 0.42 + 0.0075, 0.0085, 0.046);
     float4 flC  = fresLut1Tex.sample(linearClamp, float2(lutCoord, 0.5));
     float4 flL1 = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord - lutSpread * 0.55), 0.5));
     float4 flR1 = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord + lutSpread * 0.55), 0.5));
     float4 flL2 = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord - lutSpread * 1.15), 0.5));
     float4 flR2 = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord + lutSpread * 1.15), 0.5));
-    float4 fl = flC * 0.42 + (flL1 + flR1) * 0.21 + (flL2 + flR2) * 0.08;
+    float4 fl = flC * 0.36 + (flL1 + flR1) * 0.22 + (flL2 + flR2) * 0.10;
 
     // Smooth high-curvature limiter (`causticAA`) prevents pixel-thin aliasing spikes at tight fold cusps
-    float causticAA = 1.0 / (1.0 + aaWidth * 3.0);
+    float causticAA = 1.0 / (1.0 + aaWidth * 3.3);
 
-    // Authentic PS3 Gliding Silk Veil + Crisp Boundary Lines (`V3RgRMIkKRU`, `NDxCEV2fj-g`, `Cp4VxKCFXaI`):
-    // 1) Translucent gossamer interior (`body`) so overlapping silk layers reveal each other's boundaries,
-    // 2) Anisotropic silk sheen gliding along longitudinal curvature (`R = reflect(E, N)`) instead of plastic blobs,
-    // 3) Distinct, luminous silk boundary lines (`fl.r` + `silkBoundaryLine`) at grazing fold & outer ribbon edges!
+    // Authentic PS3 Gliding Silk Veil + Smooth Luminous Boundaries (`V3RgRMIkKRU`, `NDxCEV2fj-g`, `Cp4VxKCFXaI`):
     float oneMinusCos = saturate(1.0 - smoothAbsEdotN);
-    float silkFresnel = 0.012 + 0.988 * pow(oneMinusCos, 3.85);
+    float silkFresnel = 0.012 + 0.988 * pow(oneMinusCos, 3.80);
 
     float3 V = -E;
     float3 R = reflect(E, N);
-    float envHorizon = exp2(-18.0 * (R.y - 0.04) * (R.y - 0.04)) * saturate(0.62 + 0.38 * R.x);
-    float envUpperSilk = exp2(-24.0 * (R.y - 0.31) * (R.y - 0.31));
-    float envLowerSilk = exp2(-22.0 * (R.y + 0.27) * (R.y + 0.27)) * 0.78;
-    float silkEnv = (envHorizon * 0.20 + envUpperSilk * 0.15 + envLowerSilk * 0.12) * (0.20 + 0.80 * silkFresnel);
+    float envHorizon = exp2(-16.5 * (R.y - 0.04) * (R.y - 0.04)) * saturate(0.62 + 0.38 * R.x);
+    float envUpperSilk = exp2(-22.0 * (R.y - 0.31) * (R.y - 0.31));
+    float envLowerSilk = exp2(-20.0 * (R.y + 0.27) * (R.y + 0.27)) * 0.78;
+    float silkEnv = (envHorizon * 0.21 + envUpperSilk * 0.16 + envLowerSilk * 0.13) * (0.20 + 0.80 * silkFresnel);
 
     float3 H1 = normalize(V + float3(0.42, -0.30, 0.86));
     float3 H2 = normalize(V + float3(-0.24, 0.58, 0.78));
@@ -446,33 +443,31 @@ fragment float4 wave_fragment(
     float ndh2 = abs(dot(N, H2));
     float ndh3 = abs(dot(N, H3));
 
-    // Silky satin sheen (`pow 24..36`) + refined glossy crest highlight (`pow 115..185`) modulated by 408 silk threads
-    float specSatin = pow(ndh1, 32.0) * 0.155 + pow(ndh2, 26.0) * 0.105 + pow(ndh3, 20.0) * 0.070;
-    float specGloss = (pow(ndh1, 125.0) * 0.24 + pow(ndh2, 100.0) * 0.14 + pow(ndh3, 180.0) * 0.15) * causticAA;
-    float silkSpec = (specSatin + specGloss + silkEnv) * (0.30 + 0.70 * oneMinusCos) * mix(0.88, 1.12, stripe);
+    // Smoother satin sheen (`pow 20..30`) + creamy glossy crest highlight (`pow 95..165`) that feeds subtle HDR bloom!
+    float specSatin = pow(ndh1, 30.0) * 0.165 + pow(ndh2, 24.0) * 0.110 + pow(ndh3, 18.0) * 0.075;
+    float specGloss = (pow(ndh1, 115.0) * 0.26 + pow(ndh2, 92.0) * 0.15 + pow(ndh3, 165.0) * 0.16) * causticAA;
+    float silkSpec = (specSatin + specGloss + silkEnv) * (0.30 + 0.70 * oneMinusCos) * mix(0.92, 1.08, stripe);
 
-    // Distinct gliding silk boundary line (`smoothAbsEdotN ≈ 0.052`, width `0.044`) + soft inner silk gradient (`≈ 0.135`):
-    // Matches `V3RgRMIkKRU` ("более скользящая шелковость и виднеющиеся границы волн")!
-    float boundaryDelta = (smoothAbsEdotN - 0.052) / 0.044;
+    // Smooth gliding silk boundary line (`smoothAbsEdotN ≈ 0.056`, cushioned width `0.054`) + wide velvety inner sheen (`≈ 0.145`):
+    float boundaryDelta = (smoothAbsEdotN - 0.056) / 0.054;
     float silkBoundaryLine = exp2(-boundaryDelta * boundaryDelta * 1.4427) * causticAA;
-    float sheenDelta = (smoothAbsEdotN - 0.135) / 0.108;
-    float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * 0.135 * mix(0.90, 1.10, stripe);
+    float sheenDelta = (smoothAbsEdotN - 0.145) / 0.120;
+    float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * 0.140 * mix(0.93, 1.07, stripe);
 
     float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55);
 
-    // Subtle outer ribbon selvedge accent (`u = in.tex0.x` in `[0..1]`): makes the top & bottom silk ribbon borders
-    // gently visible as they glide and cross in 3D space, fading to zero before the mesh ends!
+    // Smooth outer ribbon selvedge accent (`u = in.tex0.x` in `[0..1]`), broadened slightly (`0.105`) for silky smoothness:
     float symRibV = 1.0 - abs(2.0 * in.tex0.x - 1.0); // 0 at v=0,1 -> 1 at center
-    float selvedgeDelta = (symRibV - 0.20) / 0.085;
-    float ribbonBorderAccent = exp2(-selvedgeDelta * selvedgeDelta * 1.4427) * 0.055 * (0.35 + 0.65 * oneMinusCos);
+    float selvedgeDelta = (symRibV - 0.21) / 0.105;
+    float ribbonBorderAccent = exp2(-selvedgeDelta * selvedgeDelta * 1.4427) * 0.052 * (0.35 + 0.65 * oneMinusCos);
 
     float vEdge = saturate(in.tex1.w) * silhouetteFeather;
 
-    // Exact `lines1.fpo` (`10@0e0..12@110`) balance: `fl.b * fresnel + fl.r * brightness * stripe`!
-    float body = (0.0042 * pow(oneMinusCos, 1.85) + ribbonBorderAccent) * mix(0.88, 1.12, stripe);
-    float rim = u.fresnel * (pow(fl.b, 1.75) * 0.255 + silkFresnel * 0.195 + satinFoldSheen);
-    float caustic = u.brightness * (fl.r * 0.235 * mix(0.78, 1.22, stripe) * causticAA + silkBoundaryLine * 0.165);
-    float specContribution = (0.64 + 0.48 * u.brightness) * silkSpec;
+    // Exact `lines1.fpo` (`10@0e0..12@110`) balance with smooth glossy highlights:
+    float body = (0.0042 * pow(oneMinusCos, 1.85) + ribbonBorderAccent) * mix(0.92, 1.08, stripe);
+    float rim = u.fresnel * (pow(fl.b, 1.75) * 0.260 + silkFresnel * 0.200 + satinFoldSheen);
+    float caustic = u.brightness * (fl.r * 0.220 * mix(0.84, 1.16, stripe) * causticAA + silkBoundaryLine * 0.165);
+    float specContribution = (0.68 + 0.50 * u.brightness) * silkSpec;
 
     float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
     float specVal = specContribution * falloffFac * vEdge * u.radianceGain;
@@ -511,10 +506,12 @@ fragment float4 wave_only_composite_fragment(
     float2 px = 1.0 / max(texDims, float2(1.0));
     float resScale = clamp(texDims.y / 1080.0, 1.0, 2.1);
 
-    // Tight sub-pixel radii (`0.82 / 1.65`) matching PS3 `LinesEdge.fpo` (`1/1920, 1/1080`) so gliding silk
-    // boundaries (`виднеющиеся границы волн` in `V3RgRMIkKRU`) remain distinct and velvety rather than blurred!
-    float2 r1 = px * (0.82 * resScale);
-    float2 r2 = px * (1.65 * resScale);
+    // Cushioned sub-pixel radii (`1.10 / 2.25`) + smooth micro-bloom halo (`r3 = 3.8 * resScale`):
+    // Gives the waves noticeably greater smoothness (`большая гладкость`) and a gentle touch of soft silk bloom
+    // (`чуточку bloom`) while preserving clean contour boundaries!
+    float2 r1 = px * (1.10 * resScale);
+    float2 r2 = px * (2.25 * resScale);
+    float2 r3 = px * (3.85 * resScale);
 
     float2 c0 = waveAccumTex.sample(linearClamp, in.uv).rg;
 
@@ -542,28 +539,42 @@ fragment float4 wave_only_composite_fragment(
     // Tangent runs strictly ALONG the wave border (smoothing any staircase jaggies without blurring across the rim!)
     float2 tangentDir = float2(-nrmDir.y, nrmDir.x);
 
-    float2 tanStep1 = tangentDir * px * (1.15 * resScale);
-    float2 tanStep2 = tangentDir * px * (2.25 * resScale);
+    float2 tanStep1 = tangentDir * px * (1.30 * resScale);
+    float2 tanStep2 = tangentDir * px * (2.65 * resScale);
     float2 tP1 = waveAccumTex.sample(linearClamp, in.uv + tanStep1).rg;
     float2 tN1 = waveAccumTex.sample(linearClamp, in.uv - tanStep1).rg;
     float2 tP2 = waveAccumTex.sample(linearClamp, in.uv + tanStep2).rg;
     float2 tN2 = waveAccumTex.sample(linearClamp, in.uv - tanStep2).rg;
 
-    // 5-tap tangent-aligned anti-aliased signal (sharp across the silk boundary, ultra-smooth along the curve!)
-    float2 tangentAA = c0 * 0.44 + (tP1 + tN1) * 0.21 + (tP2 + tN2) * 0.07;
+    // 5-tap tangent-aligned anti-aliased signal (creamy smooth along the silk curve!)
+    float2 tangentAA = c0 * 0.38 + (tP1 + tN1) * 0.22 + (tP2 + tN2) * 0.09;
 
-    // Subtle PS3 `LinesEdge.fpo` tent cushion only where edge gradient is steep
+    // Smooth PS3 `LinesEdge.fpo` tent cushion + wide 8-tap soft wave halo (`microBloom`)
     float2 outerRing =
         waveAccumTex.sample(linearClamp, in.uv + float2( r2.x,  0.0)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2(-r2.x,  0.0)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0,  r2.y)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0, -r2.y)).rg;
 
-    float2 crispBase = mix(c0, (c0 * 0.46 + (cE + cW + cS + cN) * 0.09 + (cSE + cSW + cNE + cNW) * 0.045), 0.42);
-    float2 edgeCushion = tangentAA * 0.76 + ((cE + cW + cS + cN) * 0.16 + outerRing * 0.09) * 0.24;
+    float2 r3d = r3 * 0.70710678;
+    float2 bloomRing =
+        (waveAccumTex.sample(linearClamp, in.uv + float2( r3.x,  0.0)).rg +
+         waveAccumTex.sample(linearClamp, in.uv + float2(-r3.x,  0.0)).rg +
+         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0,  r3.y)).rg +
+         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0, -r3.y)).rg) * 0.14 +
+        (waveAccumTex.sample(linearClamp, in.uv + float2( r3d.x,  r3d.y)).rg +
+         waveAccumTex.sample(linearClamp, in.uv + float2(-r3d.x,  r3d.y)).rg +
+         waveAccumTex.sample(linearClamp, in.uv + float2( r3d.x, -r3d.y)).rg +
+         waveAccumTex.sample(linearClamp, in.uv + float2(-r3d.x, -r3d.y)).rg) * 0.11;
 
-    float edgeFactor = smoothstep(0.006, 0.095, gradLen);
-    float2 w = max(mix(crispBase, edgeCushion, edgeFactor * 0.85), 0.0);
+    float2 smoothTent = c0 * 0.38 + (cE + cW + cS + cN) * 0.10 + (cSE + cSW + cNE + cNW) * 0.055;
+    float2 crispBase = mix(c0, smoothTent, 0.68);
+    float2 edgeCushion = tangentAA * 0.64 + ((cE + cW + cS + cN) * 0.14 + outerRing * 0.11) * 0.36;
+
+    float edgeFactor = smoothstep(0.004, 0.085, gradLen);
+    // Add a delicate touch of luminous wave micro-bloom (`+ 0.105 * max(bloomRing - 0.05, 0)`) around bright crests!
+    float2 softWaveBloom = max(bloomRing - float2(0.045, 0.025), 0.0) * float2(0.095, 0.125);
+    float2 w = max(mix(crispBase, edgeCushion, edgeFactor * 0.90) + softWaveBloom, 0.0);
 
     // Sample the rendered background (`bgTex`) both locally and smoothly across the horizon so the translucent
     // silk-glass wave inherits a pastel/medium-tinted version of the background hue:
@@ -816,11 +827,11 @@ fragment float4 composite_tonemap_fragment(
     float3 sSE = hdrScene.sample(linearClamp, in.uv + float2( ts.x,  ts.y)).rgb;
 
     // Exact PS3 `LinesEdge.fpo` `[0x0f0..0x2e0]` 3x3 bilinear tent AA filter `[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`
-    // cleanly anti-aliases silhouette contrast without blurring interior wave gloss!
+    // cleanly anti-aliases silhouette contrast for extra smoothness without washing out interior wave gloss!
     float3 tent = sC * 0.25 + (sN + sS + sW + sE) * 0.125 + (sNW + sNE + sSW + sSE) * 0.0625;
     float3 edgeDiff = abs(sC - tent);
     float edgeContrast = max(edgeDiff.r, max(edgeDiff.g, edgeDiff.b));
-    float edgeSoftness = smoothstep(0.011, 0.21, edgeContrast) * 0.52;
+    float edgeSoftness = smoothstep(0.009, 0.19, edgeContrast) * 0.60;
     float3 scene = mix(sC, tent, edgeSoftness);
 
     float3 h4 = max(scene * p.exposure, 0.0);
