@@ -148,12 +148,8 @@ public final class XMBSharedGPUCore {
     fileprivate var currentFrameSlot = 0
     fileprivate var lastSimTimestamp: CFTimeInterval = 0
     /// GPU evaluation of the dense wave surface (`wave_surface`): the CPU keeps the cloth physics and uploads
-    /// 361 control points instead of building 99 009 vertices (§4, notice `GPU surface`). `nil` → CPU fallback.
+    /// 361 control points instead of building 99 009 vertices (§3.11). `nil` → the sheet is built on the CPU.
     fileprivate let surfaceGPU: XMBSurfaceGPU?
-    /// Bumped by every simulation step; `encodeSurfaceIfNeeded` encodes the kernel once per step, however many
-    /// displays draw it (multi-monitor setups share one sheet).
-    private var simulationSerial: UInt64 = 0
-    private var surfaceEncodedSerial: UInt64 = 0
     fileprivate var accumulatedTime: Float = 0
     /// Wave-clock seconds the drift schedule runs on (`rawDt × waveSpeed`, without the drift itself, so the events stay
     /// exactly 2–5 min apart; frozen while paused) (§3.10)
@@ -461,10 +457,12 @@ public final class XMBSharedGPUCore {
         currentFrameSlot = (currentFrameSlot + 1) % maxFramesInFlight
         let ffdOverride: Int? = tune.ffdMode >= 0 ? min(tune.ffdMode, 3) : nil
 
-        simulationSerial += 1
-        if surfaceGPU != nil {
-            // GPU path: the CPU stops after the firmware cloth physics (361 control points, 5776 bytes uploaded by
-            // the kernel's encoder in `draw(in:)`) — the 99 009-vertex sheet and its 4.6 MB copy are gone from here.
+        // Wave surface (§3.11). GPU path: the CPU stops after the firmware cloth physics, and one small command
+        // buffer of its own carries the kernel that builds the 99 009-vertex sheet — committed here, before any
+        // display's command buffer, so every display only *reads* the sheet and multi-monitor frames stay parallel
+        // instead of waiting for each other. The 4.6 MB per-frame copy is gone with it.
+        var surfaceOnGPU = false
+        if let surfaceGPU = surfaceGPU {
             splineSim.updatePhysics(
                 time: accumulatedTime,
                 dt: simDt,
@@ -473,16 +471,30 @@ public final class XMBSharedGPUCore {
                 ffdModeOverride: ffdOverride,
                 shape: Self.makeWaveShape(tune)
             )
-        } else {
-            // CPU fallback (no Metal device or no `wave_surface` pipeline): evaluate the dense sheet here
-            splineSim.update(
-                time: accumulatedTime,
-                dt: simDt,
-                aspect: aspect,
-                params: themeFrame.simulation,
-                ffdModeOverride: ffdOverride,
-                shape: Self.makeWaveShape(tune)
-            )
+            if let surfaceCommand = commandQueue.makeCommandBuffer(),
+               surfaceGPU.encode(commandBuffer: surfaceCommand,
+                                 slot: currentFrameSlot,
+                                 simulator: splineSim,
+                                 output: vertexBuffers[currentFrameSlot]) {
+                surfaceCommand.commit()
+                surfaceOnGPU = true
+            }
+        }
+        if !surfaceOnGPU {
+            // CPU fallback: no Metal device or no `wave_surface` pipeline (`update`), or no compute encoder for this
+            // frame (`evaluateSurfaceOnCPU` — the physics already ran above). The frame draws either way.
+            if surfaceGPU == nil {
+                splineSim.update(
+                    time: accumulatedTime,
+                    dt: simDt,
+                    aspect: aspect,
+                    params: themeFrame.simulation,
+                    ffdModeOverride: ffdOverride,
+                    shape: Self.makeWaveShape(tune)
+                )
+            } else {
+                splineSim.evaluateSurfaceOnCPU()
+            }
             let vBuf = vertexBuffers[currentFrameSlot]
             let liveVertexBytes = splineSim.activeVertexCount * MemoryLayout<XMBSplineSimulator.PackedWaveVertex>.stride
             splineSim.vertices.withUnsafeBytes { rawPtr in
@@ -506,24 +518,6 @@ public final class XMBSharedGPUCore {
             particleSim.gpuInstances.withUnsafeBytes { rawPtr in
                 if let base = rawPtr.baseAddress, liveParticleBytes > 0 {
                     memcpy(pBuf.contents(), base, min(liveParticleBytes, rawPtr.count, pBuf.length))
-                }
-            }
-        }
-    }
-
-    /// Encodes this frame's wave-surface evaluation into `vertexBuffers[slot]`, once per simulation step and before
-    /// the pass that reads it (Metal's hazard tracking orders the kernel ahead of the draw in the same command
-    /// buffer). If the compute encoder cannot be created, the CPU builds the sheet instead — the frame still draws.
-    fileprivate func encodeSurfaceIfNeeded(on cmdBuf: MTLCommandBuffer, slot: Int) {
-        guard let surfaceGPU = surfaceGPU, surfaceEncodedSerial != simulationSerial else { return }
-        surfaceEncodedSerial = simulationSerial
-        let output = vertexBuffers[slot]
-        if !surfaceGPU.encode(commandBuffer: cmdBuf, slot: slot, simulator: splineSim, output: output) {
-            splineSim.evaluateSurfaceOnCPU()
-            let liveVertexBytes = splineSim.activeVertexCount * MemoryLayout<XMBSplineSimulator.PackedWaveVertex>.stride
-            splineSim.vertices.withUnsafeBytes { rawPtr in
-                if let base = rawPtr.baseAddress, let dst = output.contents() {
-                    memcpy(dst, base, min(liveVertexBytes, rawPtr.count, output.length))
                 }
             }
         }
@@ -788,10 +782,6 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             material3: Self.makeWaveMaterial3(tune)
         )
         var tintUniforms = Self.makeWaveTint(tune)
-
-        // Dense wave surface of this frame: one compute dispatch instead of ~100 000 CPU B-spline evaluations
-        // and a 4.6 MB copy into the vertex buffer (`XMBSurfaceGPU`). Shared by every display of this frame.
-        core.encodeSurfaceIfNeeded(on: cmdBuf, slot: slot)
 
         // ====================================================================
         // PASS 1A: Render 3 Interwoven Silk/Glass Wave Layers into Isolated 4x MSAA

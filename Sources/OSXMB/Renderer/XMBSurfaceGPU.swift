@@ -130,8 +130,8 @@ final class XMBSurfaceGPU {
     }
 
     /// Encodes the evaluation of this frame's surface into `output` — the vertex buffer the wave pass draws.
-    /// Call after `XMBSplineSimulator.updatePhysics(...)` and before the wave render pass of the same command
-    /// buffer (Metal's hazard tracking orders the kernel before the draw that reads its output).
+    /// Call after `XMBSplineSimulator.updatePhysics(...)`, on a command buffer that is committed before the render
+    /// command buffers: they then only *read* the sheet, so several displays stay parallel (§3.11).
     /// Returns `false` when the encoder could not be created; the caller then falls back to the CPU surface.
     @discardableResult
     func encode(
