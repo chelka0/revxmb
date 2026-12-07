@@ -65,20 +65,20 @@ public struct XMBColorRGB: Equatable, Hashable {
 
 /// Every fine-grained look parameter of the configurator.
 ///
-/// Defaults = the bundled **OG XMB** look (`configs/OG XMB.osxmb`): the user-calibrated materials, glow, sparkles and
-/// background on top of the firmware-accurate wave. The motion & shape multipliers (`waveMotion` / `waveShape`) default to
-/// `1.0` / `0.0`, an exact identity of the PS3 firmware (`XMBSplineSimulator`). `engineIdentity` is the neutral look with
-/// every shader multiplier at `1.0`.
+/// Defaults = the bundled **OG XMB** config (`configs/OG XMB.osxmb`), value for value: the user's calibration of the look
+/// *and* of the wave (inertia 1.08, turbulence 0.58, folds 2.0). Never change a default without the config file — the
+/// self-test (`--default-config`) and `scripts/gen_config_reference.py` check that both are identical.
+/// `engineIdentity` («Движок 1:1») is the exact PS3 firmware: every multiplier at `1.0`, every offset at `0.0`.
 public struct XMBTuning: Equatable {
     // Wave — motion
     public var waveSpeed: Double = 1.0
     public var ffdMode: Int = -1                 // -1 = as in PS3 preset, 0...3 = ffd_shader0..3.fpo
-    public var clothInertia: Double = 1.0
-    public var turbulence: Double = 1.0
+    public var clothInertia: Double = 1.08
+    public var turbulence: Double = 0.58
 
     // Wave — shape & camera (one firmware sheet of 19 lines)
     public var amplitude: Double = 1.0
-    public var foldDepth: Double = 1.0
+    public var foldDepth: Double = 2.0
     public var ribbonWidth: Double = 1.0
     public var offsetX: Double = 0.0
     public var offsetY: Double = 0.0
@@ -87,16 +87,16 @@ public struct XMBTuning: Equatable {
     public var pitch: Double = 0.0
 
     // Wave — material & light
-    public var waveIntensity: Double = 0.76
-    public var rimGlow: Double = 1.01
-    public var boundaryBrightness: Double = 1.06
-    public var boundaryWidth: Double = 2.31
+    public var waveIntensity: Double = 0.47
+    public var rimGlow: Double = 1.17
+    public var boundaryBrightness: Double = 0.63
+    public var boundaryWidth: Double = 1.79
     public var depthFalloff: Double = 0.0
     public var gloss: Double = 3.0
     public var glossSharpness: Double = 0.3
-    public var satinSheen: Double = 0.0
+    public var satinSheen: Double = 0.3
     public var bodyFill: Double = 7.75
-    public var selvedge: Double = 1.5
+    public var selvedge: Double = 2.81
     public var silkThreads: Double = 0.0
     public var threadDensity: Double = 0.25
 
@@ -119,7 +119,7 @@ public struct XMBTuning: Equatable {
 
     // Glow & HDR
     public var hdrGlare: Bool = true
-    public var exposure: Double = 0.87
+    public var exposure: Double = 0.73
     public var glareLevel: Double = 1.45
     public var glareThreshold: Double = 1.38
     public var waveBloom: Double = 1.23
@@ -131,7 +131,7 @@ public struct XMBTuning: Equatable {
 
     // Sparkles — look
     public var particlesEnabled: Bool = true
-    public var particleDensity: Double = 1.57
+    public var particleDensity: Double = 1.97
     public var particleSize: Double = 1.34
     public var particleBrightness: Double = 0.36
     public var glintStrength: Double = 0.92
@@ -148,7 +148,7 @@ public struct XMBTuning: Equatable {
     public var bigParticleShare: Double = 1.0
 
     // Sparkles — motion
-    public var particleTimeScale: Double = 0.58
+    public var particleTimeScale: Double = 0.32
     public var particleLifetime: Double = 0.69
     public var spinSpeed: Double = 2.16
     public var emitSpeed: Double = 0.68
@@ -774,7 +774,41 @@ extension XMBTuning {
     /// The neutral look: every shader / glow / sparkle multiplier at `1.0` (the configurator's pre-OG-XMB defaults).
     /// The wave itself is the firmware port either way.
     public static let engineIdentity: XMBTuning = {
+        // Every field is set explicitly: the defaults (OG XMB) change the wave multipliers too, this must not follow them.
         var t = XMBTuning()
+        t.waveSpeed = 1.0
+        t.ffdMode = -1
+        t.clothInertia = 1.0
+        t.turbulence = 1.0
+        t.amplitude = 1.0
+        t.foldDepth = 1.0
+        t.ribbonWidth = 1.0
+        t.offsetX = 0.0
+        t.offsetY = 0.0
+        t.zoom = 1.0
+        t.roll = 0.0
+        t.pitch = 0.0
+        t.waveColorMode = 0
+        t.waveColor = XMBColorRGB(r: 0.55, g: 0.78, b: 1.0)
+        t.waveColorStrength = 1.0
+        t.tintSaturation = 1.0
+        t.hueShift = 0.0
+        t.blackBgTint = XMBColorRGB(r: 0.75, g: 0.81, b: 1.0)
+        t.overlapCompression = 1.0
+        t.hdrGlare = true
+        t.bloomRadius = 1.0
+        t.chromaticSpread = 1.0
+        t.finalSmoothing = 1.0
+        t.dither = 1.0
+        t.particlesEnabled = true
+        t.particleColorMode = 0
+        t.particleColor = XMBColorRGB(r: 1.0, g: 0.86, b: 0.62)
+        t.pointSoftness = 1.0
+        t.bokehAmount = 1.0
+        t.bigParticleShare = 1.0
+        t.emitCone = 1.0
+        t.flowCurrent = 1.0
+        t.gravity = 1.0
         t.waveIntensity = 1.0
         t.rimGlow = 1.0
         t.boundaryBrightness = 1.0
@@ -827,7 +861,7 @@ extension XMBTuning {
         XMBTuningPreset(
             id: "ogxmb",
             title: "OG XMB",
-            subtitle: "Вид по умолчанию: откалиброванные материалы, свечение и блестки поверх точной анимации волны из прошивки PS3.",
+            subtitle: "Вид по умолчанию — конфиг OG XMB один в один: материалы, свечение, блестки и настройка волны прошивки PS3.",
             symbol: "gamecontroller",
             make: { XMBTuning() }
         ),

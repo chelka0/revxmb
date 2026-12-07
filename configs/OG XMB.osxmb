@@ -3,16 +3,16 @@
   "version": 2,
   "name": "OG XMB",
   "app": "OSXMB 1.2.0",
-  "createdAt": "2026-12-07T18:18:03Z",
+  "createdAt": "2026-12-07T19:40:08Z",
   "waveMotion": {
     "speed": 1,
     "ffdMode": "preset",
-    "inertia": 1,
-    "turbulence": 1
+    "inertia": 1.08,
+    "turbulence": 0.58
   },
   "waveShape": {
     "amplitude": 1,
-    "folds": 1,
+    "folds": 2,
     "width": 1,
     "offsetX": 0,
     "offsetY": 0,
@@ -21,16 +21,16 @@
     "pitch": 0
   },
   "waveMaterial": {
-    "intensity": 0.76,
-    "rim": 1.01,
-    "boundary": 1.06,
-    "boundaryWidth": 2.31,
+    "intensity": 0.47,
+    "rim": 1.17,
+    "boundary": 0.63,
+    "boundaryWidth": 1.79,
     "depthFalloff": 0,
     "gloss": 3,
     "glossSharpness": 0.3,
-    "sheen": 0,
+    "sheen": 0.3,
     "fill": 7.75,
-    "selvedge": 1.5,
+    "selvedge": 2.81,
     "threads": 0,
     "threadDensity": 0.25
   },
@@ -53,7 +53,7 @@
   },
   "particles": {
     "enabled": true,
-    "density": 1.57,
+    "density": 1.97,
     "size": 1.34,
     "brightness": 0.36,
     "glint": 0.92,
@@ -70,7 +70,7 @@
     "bigShare": 1
   },
   "particleMotion": {
-    "timeScale": 0.58,
+    "timeScale": 0.32,
     "lifetime": 0.69,
     "spin": 2.16,
     "emitSpeed": 0.68,
@@ -84,7 +84,7 @@
   },
   "glow": {
     "hdr": true,
-    "exposure": 0.87,
+    "exposure": 0.73,
     "level": 1.45,
     "threshold": 1.38,
     "waveBloom": 1.23,

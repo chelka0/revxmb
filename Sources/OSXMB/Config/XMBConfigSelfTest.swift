@@ -2,9 +2,10 @@ import Foundation
 import simd
 
 /// Headless self-test of the configurator registry and the `*.osxmb` codec.
-/// Run with `OSXMB.app/Contents/MacOS/OSXMB --selftest` (CI does) — exits with status 1 on any failure.
+/// Run with `OSXMB.app/Contents/MacOS/OSXMB --selftest [--default-config "configs/OG XMB.osxmb"]` (CI does) — exits with
+/// status 1 on any failure.
 public enum XMBConfigSelfTest {
-    public static func run() -> Bool {
+    public static func run(defaultConfigPath: String? = nil) -> Bool {
         var failures: [String] = []
         var checks = 0
 
@@ -210,8 +211,43 @@ public enum XMBConfigSelfTest {
         check(waveStats.medianMotion > 0.0001 && waveStats.medianMotion < 0.004,
               "firmware wave motion \(waveStats.medianMotion) NDC/frame (console 0.00064)")
 
+        // 13. The shipped default config decodes to exactly the built-in defaults: every key applied as written (nothing
+        //     clamped, skipped or unknown), every value bit-identical, the theme and the name as in the file.
+        var defaultConfigNote: String?
+        if let path = defaultConfigPath {
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let (decoded, report) = try XMBConfigFile.decode(data)
+                check(report.appliedKeys == specs.count && report.missingKeys == 0,
+                      "default config applied \(report.appliedKeys) of \(specs.count) keys")
+                check(report.clampedKeys.isEmpty && report.invalidKeys.isEmpty && report.unknownKeys.isEmpty
+                        && report.legacyKeys.isEmpty && !report.isNewerVersion,
+                      "default config not loaded as written: clamped \(report.clampedKeys), invalid \(report.invalidKeys), "
+                        + "unknown \(report.unknownKeys), skipped \(report.legacyKeys)")
+                check(decoded.tuning == reference,
+                      "default config differs from the built-in defaults: \(differingKeys(decoded.tuning, reference))")
+                check(decoded.name == "OG XMB", "default config name: \(decoded.name)")
+                let standard = XMBThemeSnapshot.standard
+                if let theme = decoded.theme {
+                    check(theme.colorMode == standard.colorMode && theme.month == standard.month
+                            && theme.timeOfDay == standard.timeOfDay && theme.presetName == standard.presetName
+                            && theme.customColor.hexString == standard.customColor.hexString,
+                          "default config theme differs from the default theme")
+                } else {
+                    check(false, "default config has no theme")
+                }
+                defaultConfigNote = "Default config: \(URL(fileURLWithPath: path).lastPathComponent) = built-in defaults "
+                    + "(\(report.appliedKeys) of \(specs.count) keys as written, theme, name)."
+            } catch {
+                check(false, "default config \(path) unreadable: \(error.localizedDescription)")
+            }
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
+            if let note = defaultConfigNote {
+                print(note)
+            }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",
                          waveStats.onScreenShare, waveStats.medianDepth, waveStats.medianMotion))
             return true
@@ -249,6 +285,22 @@ public enum XMBConfigSelfTest {
                 tuning[keyPath: kp] = other.value
             }
         }
+    }
+
+    /// Keys whose values are not bit-identical.
+    private static func differingKeys(_ a: XMBTuning, _ b: XMBTuning) -> [String] {
+        XMBTuning.specs.filter { spec in
+            switch spec.control {
+            case .slider(let kp, _, _, _):
+                return a[keyPath: kp] != b[keyPath: kp]
+            case .toggle(let kp):
+                return a[keyPath: kp] != b[keyPath: kp]
+            case .color(let kp):
+                return a[keyPath: kp] != b[keyPath: kp]
+            case .choice(let kp, _):
+                return a[keyPath: kp] != b[keyPath: kp]
+            }
+        }.map { $0.key }
     }
 
     private static func sameValue(_ a: XMBTuning, _ b: XMBTuning, _ spec: XMBTuningSpec) -> Bool {

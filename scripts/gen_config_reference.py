@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Generates docs/CONFIG_REFERENCE.md (the `*.osxmb` parameter reference) and `configs/OG XMB.osxmb` (the default
-look as a config file) from the Swift registry.
+"""Generates docs/CONFIG_REFERENCE.md (the `*.osxmb` parameter reference) from the Swift registry and checks that the
+default config `configs/OG XMB.osxmb` (the user's file, kept verbatim — never regenerated) equals the `XMBTuning`
+defaults value for value.
 
-The single source of truth is `Sources/OSXMB/Config/XMBTuning.swift` (`XMBTuning` defaults + `XMBTuning.specs`).
+Parameters come from `Sources/OSXMB/Config/XMBTuning.swift` (`XMBTuning` defaults + `XMBTuning.specs`).
 Re-run after adding / changing configurator parameters or defaults:
 
     python3 scripts/gen_config_reference.py
@@ -15,7 +16,6 @@ ROOT = Path(__file__).resolve().parent.parent
 TUNING = ROOT / "Sources/OSXMB/Config/XMBTuning.swift"
 OUTPUT = ROOT / "docs/CONFIG_REFERENCE.md"
 DEFAULT_CONFIG = ROOT / "configs/OG XMB.osxmb"
-FORMAT_VERSION = 2
 DEFAULT_THEME = {"colorMode": "preset", "month": 4, "timeOfDay": "day", "preset": "yoake", "customColor": "#1F5CC7"}
 
 SECTION_TITLES = {
@@ -153,10 +153,10 @@ def main():
         "",
         "> Файл сгенерирован `scripts/gen_config_reference.py` из реестра `Sources/OSXMB/Config/XMBTuning.swift` — не правьте вручную.",
         "",
-        f"Конфигуратор управляет **{len(specs)} параметрами**. Значения по умолчанию (столбец «По умолч.») — вид **OG XMB**",
-        "(`configs/OG XMB.osxmb`). Множители движения и формы волны (`waveMotion`, `waveShape`) по умолчанию равны `1` / `0`",
-        "и в точности повторяют прошивку PS3. Конфиг — обычный JSON (UTF-8); при импорте можно указывать только нужные ключи —",
-        "остальные берутся из значений по умолчанию.",
+        f"Конфигуратор управляет **{len(specs)} параметрами**. Значения по умолчанию (столбец «По умолч.») — конфиг **OG XMB**",
+        "(`configs/OG XMB.osxmb`) один в один, включая настройку волны (инерция, турбулентность, складки). Точную прошивку PS3",
+        "(все множители `1`, сдвиги `0`) даёт стиль «Движок 1:1». Конфиг — обычный JSON (UTF-8); при импорте можно указывать",
+        "только нужные ключи — остальные берутся из значений по умолчанию.",
         "",
         "## Структура файла",
         "",
@@ -222,39 +222,49 @@ def main():
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT.write_text("\n".join(lines), encoding="utf-8")
     print(f"wrote {OUTPUT.relative_to(ROOT)}: {len(specs)} parameters in {len(by_section)} sections")
-    write_default_config(defaults, specs, by_section)
+    check_default_config(defaults, specs)
 
 
-def json_value(spec, default):
+def file_value(spec, default):
+    """The `XMBTuning` default as it appears in a config file."""
     if spec["kind"] == "num":
-        return num(default)
+        return float(default)
     if spec["kind"] == "flag":
-        return "true" if default else "false"
+        return bool(default)
     if spec["kind"] == "color":
-        return json.dumps(hex_color(default))
+        return hex_color(default)
     for value, oid, _ in spec["options"]:
         if int(value) == default:
-            return json.dumps(oid)
-    return str(default)
+            return oid
+    return default
 
 
-def write_default_config(defaults, specs, by_section):
-    """`configs/OG XMB.osxmb` in the exact layout `XMBConfigFile.encode` writes."""
-    blocks = [
-        '  "format": "osxmb-config"',
-        f'  "version": {FORMAT_VERSION}',
-        '  "name": "OG XMB"',
-        '  "app": "OSXMB 1.2.0"',
-        '  "createdAt": "2026-12-07T18:18:03Z"',
-    ]
-    for section, items in by_section.items():
-        entries = [f'    "{spec["key"].split(".", 1)[1]}": {json_value(spec, defaults[spec["kp"]])}' for spec in items]
-        blocks.append(f'  "{section}": {{\n' + ",\n".join(entries) + "\n  }")
-    theme = [f'    "{k}": {json.dumps(v, ensure_ascii=False)}' for k, v in DEFAULT_THEME.items()]
-    blocks.append('  "theme": {\n' + ",\n".join(theme) + "\n  }")
-    DEFAULT_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    DEFAULT_CONFIG.write_text("{\n" + ",\n".join(blocks) + "\n}\n", encoding="utf-8")
-    print(f"wrote {DEFAULT_CONFIG.relative_to(ROOT)}")
+def check_default_config(defaults, specs):
+    """`configs/OG XMB.osxmb` is the user's file kept verbatim; the Swift defaults must equal it exactly."""
+    config = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    problems = []
+    seen = set()
+    for spec in specs:
+        section, key = spec["key"].split(".", 1)
+        if key not in config.get(section, {}):
+            problems.append(f"{spec['key']}: missing in the file")
+            continue
+        seen.add(spec["key"])
+        raw = config[section][key]
+        want = raw.upper() if spec["kind"] == "color" else (float(raw) if spec["kind"] == "num" else raw)
+        have = file_value(spec, defaults[spec["kp"]])
+        if want != have:
+            problems.append(f"{spec['key']}: file {raw!r}, XMBTuning default {have!r}")
+    for section, values in config.items():
+        if isinstance(values, dict) and section != "theme":
+            problems += [f"{section}.{k}: not a configurator key" for k in values if f"{section}.{k}" not in seen]
+    if config.get("theme") != DEFAULT_THEME:
+        problems.append(f"theme: file {config.get('theme')}, default theme {DEFAULT_THEME}")
+    if config.get("name") != "OG XMB":
+        problems.append(f"name: {config.get('name')!r}")
+    if problems:
+        raise SystemExit(f"{DEFAULT_CONFIG.relative_to(ROOT)} does not match the XMBTuning defaults:\n  " + "\n  ".join(problems))
+    print(f"checked {DEFAULT_CONFIG.relative_to(ROOT)}: all {len(seen)} values, theme and name equal the defaults")
 
 
 if __name__ == "__main__":

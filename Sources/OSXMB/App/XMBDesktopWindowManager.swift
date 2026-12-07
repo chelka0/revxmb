@@ -142,7 +142,9 @@ public final class XMBDesktopWindowManager {
             window.hasShadow = false
             window.backgroundColor = .black
             window.isReleasedWhenClosed = false
-            window.sharingType = .none
+            // Captured like the system wallpaper by screenshots, screen recording and screen sharing. `.none` opted the
+            // window out of every capture: screenshots showed white and recordings the stock wallpaper beneath it.
+            window.sharingType = .readOnly
 
             let mtkView = MTKView(frame: NSRect(origin: .zero, size: frame.size))
             mtkView.autoresizingMask = [.width, .height]

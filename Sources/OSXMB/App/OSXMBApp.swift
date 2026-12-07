@@ -154,9 +154,14 @@ public final class XMBAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct OSXMBMain {
     static func main() {
-        // Headless registry / config-file self-test (used by CI): `OSXMB --selftest`
-        if CommandLine.arguments.contains("--selftest") {
-            let passed = XMBConfigSelfTest.run()
+        // Headless registry / config-file self-test (used by CI): `OSXMB --selftest [--default-config <file>]`
+        let arguments = CommandLine.arguments
+        if arguments.contains("--selftest") {
+            var defaultConfigPath: String?
+            if let flag = arguments.firstIndex(of: "--default-config"), flag + 1 < arguments.count {
+                defaultConfigPath = arguments[flag + 1]
+            }
+            let passed = XMBConfigSelfTest.run(defaultConfigPath: defaultConfigPath)
             exit(passed ? 0 : 1)
         }
 
