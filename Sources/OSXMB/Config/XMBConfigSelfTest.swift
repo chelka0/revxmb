@@ -326,12 +326,172 @@ public enum XMBConfigSelfTest {
             check(false, "self-test dates could not be built")
         }
 
+        // 15. Theme changes (`XMBThemeTransition`): the waves and the sparkles never move with the theme — every theme
+        //     drives the simulation with the default theme's scene, so a wave simulated through a run of theme switches
+        //     stays bit-identical to one that never switched — and the look eases into the new theme over ~1 s
+        //     (background cross-fade, wave / sparkle / HDR look), ending exactly on it.
+        var themeNote: String?
+        if let presets = XMBResourceLocator.loadPresetBundle(),
+           let noon = utc.date(from: DateComponents(year: 2026, month: 9, day: 5, hour: 13, minute: 30)),
+           let dusk = utc.date(from: DateComponents(year: 2026, month: 9, day: 5, hour: 18, minute: 0)),
+           let laterDusk = utc.date(from: DateComponents(year: 2026, month: 9, day: 5, hour: 18, minute: 40)),
+           let monthEnd = utc.date(from: DateComponents(year: 2026, month: 9, day: 30, hour: 23, minute: 59, second: 59)),
+           let monthStart = utc.date(from: DateComponents(year: 2026, month: 10, day: 1, hour: 0, minute: 0, second: 1)) {
+            // Every kind of theme: the default, all raw presets, PS3 auto, fixed months, custom colours, all 24 wallpapers
+            var themes: [XMBThemeSnapshot] = [.standard]
+            for name in presets.overrides.keys.sorted() {
+                var preset = XMBThemeSnapshot.standard
+                preset.presetName = name
+                themes.append(preset)
+            }
+            var autoTheme = XMBThemeSnapshot.standard
+            autoTheme.colorMode = .ps3Auto
+            themes.append(autoTheme)
+            for choice in [XMBTimeOfDayChoice.yoake, .day, .higure, .night] {
+                var fixed = XMBThemeSnapshot.standard
+                fixed.colorMode = .fixedMonth
+                fixed.month = 7
+                fixed.timeOfDay = choice
+                themes.append(fixed)
+                var custom = fixed
+                custom.colorMode = .customColor
+                custom.customColor = XMBColorRGB(r: 0.9, g: 0.2, b: 0.3)
+                themes.append(custom)
+            }
+            themes += XMBWallpaper.all.map { $0.theme() }
+
+            // The scene of the waves is the default theme's, so the default look did not change
+            let scene = XMBResolvedParams.from(base: presets.default, override: presets.overrides[XMBThemeSnapshot.standard.presetName])
+            var switcher = XMBThemeTransition(bundle: presets)
+            var holder = XMBThemeTransition(bundle: presets)
+            check(switcher.simulation == scene, "wave scene is not the default theme's (\(XMBThemeTransition.waveScenePreset))")
+            let resting = switcher.restingFrame(theme: .standard, date: noon, calendar: utc)
+            check(resting.look == scene && resting.target == scene && resting.previousBackgroundWeight == 0.0,
+                  "the default theme no longer shows its own scene as is")
+
+            // A wave through a theme switch every 0.1 s vs a wave that never switched (+ control: the themes' own scenes)
+            let steady = XMBSplineSimulator(numU: 128, numV: 64)
+            let switching = XMBSplineSimulator(numU: 128, numV: 64)
+            let control = XMBSplineSimulator(numU: 128, numV: 64)
+            var switches = 0
+            var lastSerial = 0
+            var sameSimulation = true
+            for frame in 0..<(themes.count * 6) {
+                let now = 100.0 + Double(frame) / 60.0
+                let held = holder.frame(theme: .standard, date: noon, now: now, calendar: utc)
+                let switched = switcher.frame(theme: themes[frame / 6], date: noon, now: now, calendar: utc)
+                if switched.serial != lastSerial {
+                    switches += 1
+                    lastSerial = switched.serial
+                }
+                sameSimulation = sameSimulation && held.simulation == scene && switched.simulation == scene
+                steady.update(time: Float(now), dt: 1.0 / 60.0, aspect: 16.0 / 9.0, params: held.simulation)
+                switching.update(time: Float(now), dt: 1.0 / 60.0, aspect: 16.0 / 9.0, params: switched.simulation)
+                control.update(time: Float(now), dt: 1.0 / 60.0, aspect: 16.0 / 9.0, params: switched.target)
+            }
+            check(switches == themes.count - 1, "\(switches) theme fades started for \(themes.count - 1) theme changes")
+            check(sameSimulation, "a theme drove the wave / sparkle simulation with its own scene")
+            check(Self.sameBytes(steady.vertices, switching.vertices), "the waves moved when the theme changed")
+            check(!Self.sameBytes(steady.vertices, control.vertices),
+                  "control failed: the themes' own scenes do not move the wave, so the check above proves nothing")
+
+            // A change fades over ~1 s (smoothstep) from exactly what was on screen and ends exactly on the new theme
+            var fade = XMBThemeTransition(bundle: presets)
+            var nightPreset = XMBThemeSnapshot.standard
+            nightPreset.presetName = "night"
+            let nightLook = fade.restingFrame(theme: nightPreset, date: noon, calendar: utc).target
+            check(nightLook.exposure != scene.exposure && nightLook.brightness != scene.brightness,
+                  "control failed: the night and default looks are equal")
+            _ = fade.frame(theme: .standard, date: noon, now: 10.0, calendar: utc)
+            let start = fade.frame(theme: nightPreset, date: noon, now: 20.0, calendar: utc)
+            let half = fade.frame(theme: nightPreset, date: noon, now: 20.5, calendar: utc)
+            let late = fade.frame(theme: nightPreset, date: noon, now: 20.95, calendar: utc)
+            let end = fade.frame(theme: nightPreset, date: noon, now: 21.0, calendar: utc)
+            let after = fade.frame(theme: nightPreset, date: noon, now: 25.0, calendar: utc)
+            check(start.serial == 1 && start.previousBackgroundWeight == 1.0 && start.look == scene,
+                  "a theme change jumped instead of starting a fade (previous background \(start.previousBackgroundWeight))")
+            check(abs(half.previousBackgroundWeight - 0.5) < 1e-6
+                    && abs(half.look.exposure - (scene.exposure + nightLook.exposure) * 0.5) < 1e-5
+                    && abs(half.look.brightness - (scene.brightness + nightLook.brightness) * 0.5) < 1e-5,
+                  "theme fade midpoint wrong: previous background \(half.previousBackgroundWeight), exposure \(half.look.exposure)")
+            check(late.previousBackgroundWeight > 0.0 && late.previousBackgroundWeight < 0.01,
+                  "theme fade is not ~1 s long: \(late.previousBackgroundWeight) of the previous background left at 0.95 s")
+            check(end.previousBackgroundWeight == 0.0 && end.look == nightLook && end.target == nightLook,
+                  "theme fade does not end exactly on the new theme")
+            check(after.serial == 1 && after.previousBackgroundWeight == 0.0 && after.look == nightLook,
+                  "theme fade restarted on its own")
+
+            // A change in the middle of a fade continues from what is on screen (no jump back)
+            var dayPreset = XMBThemeSnapshot.standard
+            dayPreset.presetName = "day"
+            _ = fade.frame(theme: dayPreset, date: noon, now: 30.0, calendar: utc)
+            let midway = fade.frame(theme: dayPreset, date: noon, now: 30.4, calendar: utc)
+            let swapped = fade.frame(theme: nightPreset, date: noon, now: 30.4 + 1.0 / 60.0, calendar: utc)
+            check(swapped.serial == midway.serial + 1 && swapped.look == midway.look && swapped.previousBackgroundWeight == 1.0,
+                  "a theme change during a fade jumped")
+
+            // The PS3 clock is no theme change: it follows directly, without a fade
+            var clock = XMBThemeTransition(bundle: presets)
+            let duskFrame = clock.frame(theme: autoTheme, date: dusk, now: 1.0, calendar: utc)
+            let laterFrame = clock.frame(theme: autoTheme, date: laterDusk, now: 1.0 + 1.0 / 60.0, calendar: utc)
+            check(laterFrame.serial == duskFrame.serial && laterFrame.previousBackgroundWeight == 0.0
+                    && laterFrame.look == laterFrame.target && laterFrame.target != duskFrame.target,
+                  "the PS3 clock started a theme fade instead of following directly")
+
+            // A new calendar month cross-fades too (PS3 auto, raw presets, custom colour show the calendar month)
+            var rollover = XMBThemeTransition(bundle: presets)
+            let lastDay = rollover.frame(theme: autoTheme, date: monthEnd, now: 3.0, calendar: utc)
+            let firstDay = rollover.frame(theme: autoTheme, date: monthStart, now: 3.0 + 1.0 / 60.0, calendar: utc)
+            check(lastDay.background.month1 == 9 && firstDay.background.month1 == 10
+                    && firstDay.serial == lastDay.serial + 1 && firstDay.previousBackgroundWeight == 1.0,
+                  "the calendar month rollover is not cross-faded")
+
+            // The custom colour follows the picker (drags included) and settles on a new colour within ~1 s
+            var tint = XMBThemeTransition(bundle: presets)
+            var red = XMBThemeSnapshot.standard
+            red.colorMode = .customColor
+            red.customColor = XMBColorRGB(r: 1.0, g: 0.0, b: 0.0)
+            var blue = red
+            blue.customColor = XMBColorRGB(r: 0.0, g: 0.0, b: 1.0)
+            let atRest = tint.frame(theme: red, date: noon, now: 0.0, calendar: utc)
+            var firstStep = atRest
+            var oneSecond = atRest
+            var settled = atRest
+            for frame in 1...180 {
+                let shown = tint.frame(theme: blue, date: noon, now: Double(frame) / 60.0, calendar: utc)
+                if frame == 1 {
+                    firstStep = shown
+                }
+                if frame == 60 {
+                    oneSecond = shown
+                }
+                settled = shown
+            }
+            let blueRGB = SIMD3<Float>(0.0, 0.0, 1.0)
+            check(atRest.customColor == SIMD3<Float>(1.0, 0.0, 0.0), "custom colour not shown as is at rest")
+            check(settled.serial == atRest.serial, "custom colour edits restart the cross-fade (the picker would freeze)")
+            check(firstStep.customColor.z > 0.0 && firstStep.customColor.z < 0.2,
+                  "custom colour jumped instead of easing: \(firstStep.customColor)")
+            check(simd_length(oneSecond.customColor - blueRGB) < 0.035,
+                  "custom colour still far from the new one after 1 s: \(oneSecond.customColor)")
+            check(settled.customColor == blueRGB, "custom colour does not settle exactly: \(settled.customColor)")
+
+            themeNote = "Theme changes: waves bit-identical through \(switches) theme switches (\(themes.count) themes), "
+                + String(format: "look and background fade %.1f s (%.2f at 0.5 s), ending exactly on the new theme.",
+                         XMBThemeTransition.duration, 1.0 - half.previousBackgroundWeight)
+        } else {
+            check(false, "presets.json or the self-test dates unavailable: theme changes cannot be checked")
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
             if let note = defaultConfigNote {
                 print(note)
             }
             if let note = wallpaperNote {
+                print(note)
+            }
+            if let note = themeNote {
                 print(note)
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",
@@ -343,6 +503,14 @@ public enum XMBConfigSelfTest {
             print("  - \(failure)")
         }
         return false
+    }
+
+    /// Byte-exact comparison of two arrays of plain floats (e.g. `PackedWaveVertex`: 12 floats, no padding).
+    private static func sameBytes<T>(_ a: [T], _ b: [T]) -> Bool {
+        guard a.count == b.count else { return false }
+        return a.withUnsafeBytes { pa in
+            b.withUnsafeBytes { pb in pa.elementsEqual(pb) }
+        }
     }
 
     /// Moves one parameter to a clearly different, JSON-exact value inside its range.

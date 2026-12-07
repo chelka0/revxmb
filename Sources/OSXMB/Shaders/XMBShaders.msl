@@ -33,7 +33,8 @@ struct BackgroundUniforms {
     int colourShader;       // 0 = the original month textures as is (back_colours0), 1 = Music/Welcome (back_colours1)
     float exposure;
     float whiteSqrRcp;
-    float4 tune;            // Configurator: x = background brightness, y = background saturation (1.0 = PS3), zw = reserved
+    float4 tune;            // x = background brightness, y = background saturation (1.0 = PS3) of the configurator,
+                            // z = weight of the previous background (theme cross-fade, 1 → 0 in ~1 s), w = reserved
 };
 
 struct WaveVertex {
@@ -301,6 +302,9 @@ static float4 ps3_background_color(
     return float4(max(finalBg, 0.0), 1.0);
 }
 
+// Theme cross-fade: `previousBackground` is this display's copy of the background it showed before the theme changed
+// (same size, already tuned); it fades out with weight `bg.tune.z` while the new theme fades in. The wave tint and the
+// "follow the waves" sparkle tint are sampled from this pass's output, so they fade with it.
 fragment float4 background_fragment(
     FullscreenVarying in [[stage_in]],
     constant BackgroundUniforms &bg [[buffer(0)]],
@@ -308,10 +312,18 @@ fragment float4 background_fragment(
     texture2d<float> monthDay2 [[texture(1)]],
     texture2d<float> monthNight1 [[texture(2)]],
     texture2d<float> monthNight2 [[texture(3)]],
+    texture2d<float> previousBackground [[texture(4)]],
     sampler linearClamp [[sampler(0)]]
 ) {
     float4 ps3 = ps3_background_color(in, bg, monthDay1, monthDay2, monthNight1, monthNight2, linearClamp);
-    return float4(apply_background_tune(ps3.rgb, bg.tune), 1.0);
+    float3 col = apply_background_tune(ps3.rgb, bg.tune);
+    float previousWeight = saturate(bg.tune.z);
+    if (previousWeight > 0.0) {
+        uint2 maxTexel = uint2(max(previousBackground.get_width(), 1u) - 1u, max(previousBackground.get_height(), 1u) - 1u);
+        uint2 texel = min(uint2(in.position.xy), maxTexel);
+        col = mix(col, previousBackground.read(texel).rgb, previousWeight);
+    }
+    return float4(col, 1.0);
 }
 
 // ----------------------------------------------------------------------------
@@ -515,7 +527,10 @@ fragment float4 wave_fragment(
     float hgradPeak = max(hgradRaw.r, max(hgradRaw.g, hgradRaw.b));
     // Note: in PS3 `black` / `coldboot1` presets `hgrad` is `(0,0,0)` in `BACKGROUND.mnu`; normalize to `0.90`
     // so the wave stays visible on a pitch-black background (`image-3,4,8,9`)!
-    float hgradScale = (hgradPeak > 0.05) ? clamp(hgradPeak, 0.78, 1.15) : 0.90;
+    // Below `0.05` it eases into `0.90` (instead of stepping) so a theme cross-fade to / from `black` does not pop;
+    // the resting values (`0` or the preset colours >= 0.8) give exactly the same scale as before.
+    float hgradScale = (hgradPeak > 0.05) ? clamp(hgradPeak, 0.78, 1.15)
+                                          : mix(0.90, 0.78, smoothstep(0.0, 0.05, hgradPeak));
 
     float outBodyRim = waveVal * hgradScale;
     float outSpec = specVal * hgradScale;

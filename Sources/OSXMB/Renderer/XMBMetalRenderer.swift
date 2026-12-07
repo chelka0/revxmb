@@ -20,7 +20,7 @@ private struct MetalBackgroundUniforms {
     var colourShader: Int32
     var exposure: Float
     var whiteSqrRcp: Float
-    var tune: SIMD4<Float> // configurator: x = background brightness, y = background saturation (1.0 = PS3)
+    var tune: SIMD4<Float> // x/y = configurator background brightness/saturation, z = previous background (theme fade)
 }
 
 private struct MetalWaveUniforms {
@@ -134,7 +134,10 @@ public final class XMBSharedGPUCore {
     fileprivate var currentFrameSlot = 0
     fileprivate var lastSimTimestamp: CFTimeInterval = 0
     fileprivate var accumulatedTime: Float = 0
-    fileprivate var currentResolvedParams = XMBResolvedParams()
+    // Theme → parameters (`XMBThemeTransition`): the wave & sparkle motion stay on one scene for every theme, the
+    // look eases over ~1 s after a theme change; `currentThemeFrame` is shared by all displays of a frame.
+    fileprivate var themeTransition: XMBThemeTransition
+    fileprivate var currentThemeFrame: XMBThemeFrame
 
     private init?() {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -164,16 +167,21 @@ public final class XMBSharedGPUCore {
         }
 
         // Load presets.json
+        let presets: XMBPresetBundle
         if let bundle = XMBResourceLocator.loadPresetBundle() {
-            self.presetBundle = bundle
+            presets = bundle
         } else {
             NSLog("[OSXMB] Warning: presets.json not found, using built-in PS3 defaults")
-            self.presetBundle = XMBPresetBundle(
+            presets = XMBPresetBundle(
                 source: "builtin",
                 default: XMBPresetData(background: [:], hdr: [:], line1: [:], particles: [:], particles_spe: nil, particles_ui: nil),
                 overrides: [:]
             )
         }
+        self.presetBundle = presets
+        let transition = XMBThemeTransition(bundle: presets)
+        self.themeTransition = transition
+        self.currentThemeFrame = transition.restingFrame(theme: .standard)
 
         // Build Samplers
         let clampDesc = MTLSamplerDescriptor()
@@ -378,9 +386,9 @@ public final class XMBSharedGPUCore {
             accumulatedTime += simDt
         }
 
-        // Resolve active PS3 .mnu parameters
-        let resolved = resolveActiveParams(settings: settings)
-        self.currentResolvedParams = resolved
+        // Theme of this frame: the look eases after a change, the motion never depends on the theme
+        let themeFrame = themeTransition.frame(theme: settings.themeSnapshot, now: now)
+        currentThemeFrame = themeFrame
 
         currentFrameSlot = (currentFrameSlot + 1) % maxFramesInFlight
         let ffdOverride: Int? = tune.ffdMode >= 0 ? min(tune.ffdMode, 3) : nil
@@ -389,7 +397,7 @@ public final class XMBSharedGPUCore {
             time: accumulatedTime,
             dt: simDt,
             aspect: aspect,
-            params: resolved,
+            params: themeFrame.simulation,
             ffdModeOverride: ffdOverride,
             shape: Self.makeWaveShape(tune)
         )
@@ -406,7 +414,7 @@ public final class XMBSharedGPUCore {
             let particleDt: Float = settings.isPaused ? 0.0 : rawDt * Float(tune.particleTimeScale)
             particleSim.step(
                 dt: particleDt,
-                params: resolved,
+                params: themeFrame.simulation,
                 tuning: Self.makeSparkleTuning(tune),
                 splineVertices: splineSim.vertices,
                 spawnVertexCount: splineSim.activeVertexCount
@@ -455,52 +463,6 @@ public final class XMBSharedGPUCore {
         sparkle.bigShare = Float(tune.bigParticleShare)
         return sparkle
     }
-
-    // MARK: - Time-of-Day & Preset Resolution (authentic PS3 smooth transitions)
-
-    /// Month textures, scene hour and day ↔ night texture blend of the current theme (`XMBBackgroundState.resolve`;
-    /// raw presets other than `night` / `black` show the day texture, one of the 24 wallpapers shows only itself).
-    public func resolveTimeAndMonth(settings: XMBSettings) -> (
-        month1: Int,
-        month2: Int,
-        monthBlend: Float,
-        dayMinutes: Float,
-        nightDayBlend: Float
-    ) {
-        let state = XMBBackgroundState.resolve(theme: settings.themeSnapshot)
-        return (state.month1, state.month2, state.monthBlend, state.dayMinutes, state.nightDayBlend)
-    }
-
-    private func resolveActiveParams(settings: XMBSettings) -> XMBResolvedParams {
-        let base = presetBundle.default
-        if settings.colorMode == .originalPreset {
-            let ov = presetBundle.overrides[settings.selectedPresetName]
-            return XMBResolvedParams.from(base: base, override: ov)
-        }
-
-        // Interpolate smoothly between PS3 `night`, `yoake` (dawn), `day`, and `higure` (dusk) overrides!
-        let dayP = XMBResolvedParams.from(base: base, override: presetBundle.overrides["day"])
-        let nightP = XMBResolvedParams.from(base: base, override: presetBundle.overrides["night"])
-        let yoakeP = XMBResolvedParams.from(base: base, override: presetBundle.overrides["yoake"])
-        let higureP = XMBResolvedParams.from(base: base, override: presetBundle.overrides["higure"])
-
-        let (_, _, _, dayMinutes, _) = resolveTimeAndMonth(settings: settings)
-        let h = dayMinutes / 60.0
-
-        if h < 4.0 || h >= 21.5 {
-            return nightP
-        } else if h < 6.0 {
-            return XMBResolvedParams.interpolate(nightP, yoakeP, t: (h - 4.0) / 2.0)
-        } else if h < 8.5 {
-            return XMBResolvedParams.interpolate(yoakeP, dayP, t: (h - 6.0) / 2.5)
-        } else if h < 17.5 {
-            return dayP
-        } else if h < 19.5 {
-            return XMBResolvedParams.interpolate(dayP, higureP, t: (h - 17.5) / 2.0)
-        } else {
-            return XMBResolvedParams.interpolate(higureP, nightP, t: (h - 19.5) / 2.0)
-        }
-    }
 }
 
 // MARK: - Per-View / Per-Monitor Metal Renderer
@@ -518,6 +480,13 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
     private var bloomPongTex: MTLTexture?
     private var cachedWidth: Int = 0
     private var cachedHeight: Int = 0
+
+    // Theme cross-fade (`XMBThemeTransition`): on a theme change this display copies the background it shows
+    // (`bgSceneTex`) into `bgPreviousTex` and fades it out over ~1 s in `background_fragment`.
+    private var bgPreviousTex: MTLTexture?
+    private var capturedThemeSerial: Int = -1
+    private var hasBackgroundImage = false
+    private var previousBackgroundValid = false
 
     public init?(mtkView: MTKView, settings: XMBSettings = .shared) {
         guard let sharedCore = XMBSharedGPUCore.shared else { return nil }
@@ -554,6 +523,10 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         hdrSceneTex = core.device.makeTexture(descriptor: hdrDesc)
         bgSceneTex = core.device.makeTexture(descriptor: hdrDesc)
         waveAccumTex = core.device.makeTexture(descriptor: hdrDesc)
+        bgPreviousTex = core.device.makeTexture(descriptor: hdrDesc)
+        // New (undefined) contents: nothing to fade from until a background has been drawn again
+        hasBackgroundImage = false
+        previousBackgroundValid = false
 
         if core.hdrSampleCount > 1 {
             let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -620,34 +593,57 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         // Advance shared PS3 SPU `spline.elf` + particle simulation once for this frame timestamp
         core.stepSimulationIfNeeded(now: CACurrentMediaTime(), aspect: aspect, settings: settings)
 
-        let params = core.currentResolvedParams
+        // Theme of this frame (shared by all displays): `look` = waves / sparkles / HDR, eased for ~1 s after a theme
+        // change; `target` + `background` = the current theme exactly (background pass, cross-faded below);
+        // `simulation` = wave structure that never depends on the theme.
+        let themeFrame = core.currentThemeFrame
+        let params = themeFrame.look
+        let target = themeFrame.target
+        let bgState = themeFrame.background
         let slot = core.currentFrameSlot
         // Configurator look (the PS3 reference while the A/B comparison is held)
         let tune = settings.effectiveTuning
         let brightnessMul = Float(tune.exposure)
 
-        // Resolve month & day/night blend
-        let (m1, m2, mBlend, dayMin, ndBlend) = core.resolveTimeAndMonth(settings: settings)
-        let effectiveNightDay = ndBlend
+        // Theme changed: keep a copy of the background this display shows right now (possibly itself mid-fade) and
+        // fade it out while the new one fades in. Encoded first, so it copies the previous frame's `bgSceneTex`.
+        if themeFrame.serial != capturedThemeSerial {
+            capturedThemeSerial = themeFrame.serial
+            previousBackgroundValid = false
+            if hasBackgroundImage, let previousTex = bgPreviousTex, let blit = cmdBuf.makeBlitCommandEncoder() {
+                blit.copy(from: bgTex, to: previousTex)
+                blit.endEncoding()
+                previousBackgroundValid = true
+            }
+        }
+        let previousWeight: Float = previousBackgroundValid ? themeFrame.previousBackgroundWeight : 0.0
+        if previousWeight <= 0.0 {
+            previousBackgroundValid = false
+        }
 
-        let isCustom = (settings.colorMode == .customColor)
-        let customRGB = settings.customColorSIMD
+        let isCustom = (themeFrame.theme.colorMode == .customColor)
+        let customRGB = themeFrame.customColor
 
         var bgUniforms = MetalBackgroundUniforms(
-            color1: SIMD4<Float>(params.bgColor1, 1.0),
-            color2: SIMD4<Float>(params.bgColor2, 1.0),
-            color3: SIMD4<Float>(params.bgColor3, 1.0),
-            color4: SIMD4<Float>(params.bgColor4, 1.0),
+            color1: SIMD4<Float>(target.bgColor1, 1.0),
+            color2: SIMD4<Float>(target.bgColor2, 1.0),
+            color3: SIMD4<Float>(target.bgColor3, 1.0),
+            color4: SIMD4<Float>(target.bgColor4, 1.0),
             customColor: SIMD4<Float>(customRGB, isCustom ? 1.0 : 0.0),
-            dayTime: dayMin,
-            nightTime: dayMin,
-            monthBlend: mBlend,
-            nightDayBlend: effectiveNightDay,
-            nightBrightness: params.nightWhitBias,
-            colourShader: Int32(params.colourShader),
+            dayTime: bgState.dayMinutes,
+            nightTime: bgState.dayMinutes,
+            monthBlend: bgState.monthBlend,
+            nightDayBlend: bgState.nightDayBlend,
+            nightBrightness: target.nightWhitBias,
+            colourShader: Int32(target.colourShader),
             exposure: params.exposure * brightnessMul,
             whiteSqrRcp: 1.0 / max(params.whiteLevel * params.whiteLevel, 0.05),
-            tune: SIMD4<Float>(Float(tune.backgroundBrightness), Float(tune.backgroundSaturation), 0.0, 0.0)
+            tune: SIMD4<Float>(
+                Float(tune.backgroundBrightness),
+                Float(tune.backgroundSaturation),
+                previousWeight,
+                0.0
+            )
         )
 
         // Camera & projection: the firmware draws the wave and the particles with one camera — eye at (0, 0, 2),
@@ -668,8 +664,9 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         var waveUniforms = MetalWaveUniforms(
             hgradLeft: SIMD4<Float>(params.bgColor3, 1.0),
             hgradRight: SIMD4<Float>(params.bgColor4, 1.0),
-            spacing: params.spacing * Float(tune.threadDensity),
-            thinness: params.thinness,
+            // Silk-thread layout belongs to the wave structure: the same for every theme (no sliding threads)
+            spacing: themeFrame.simulation.spacing * Float(tune.threadDensity),
+            thinness: themeFrame.simulation.thinness,
             brightness: params.brightness * brightnessMul,
             mipmapBias: params.mipmapBias,
             fresnel: params.fresnel * brightnessMul * Float(tune.rimGlow),
@@ -731,13 +728,16 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             bgEnc.setRenderPipelineState(core.backgroundPipeline)
             bgEnc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
             bgEnc.setFragmentBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
-            bgEnc.setFragmentTexture(core.monthDayTextures[m1 - 1], index: 0)
-            bgEnc.setFragmentTexture(core.monthDayTextures[m2 - 1], index: 1)
-            bgEnc.setFragmentTexture(core.monthNightTextures[m1 - 1], index: 2)
-            bgEnc.setFragmentTexture(core.monthNightTextures[m2 - 1], index: 3)
+            bgEnc.setFragmentTexture(core.monthDayTextures[bgState.month1 - 1], index: 0)
+            bgEnc.setFragmentTexture(core.monthDayTextures[bgState.month2 - 1], index: 1)
+            bgEnc.setFragmentTexture(core.monthNightTextures[bgState.month1 - 1], index: 2)
+            bgEnc.setFragmentTexture(core.monthNightTextures[bgState.month2 - 1], index: 3)
+            // Previous background of the theme cross-fade (weight `tune.z`; never the pass's own target)
+            bgEnc.setFragmentTexture(bgPreviousTex ?? core.noiseTex, index: 4)
             bgEnc.setFragmentSamplerState(core.linearClampSampler, index: 0)
             bgEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             bgEnc.endEncoding()
+            hasBackgroundImage = true
         }
 
         // Copy rendered background into `hdrSceneTex` so `wave_only_composite_fragment` can simultaneously

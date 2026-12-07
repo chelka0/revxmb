@@ -27,7 +27,7 @@ public struct XMBPresetOverride: Codable {
 
 // MARK: - Resolved Runtime Parameters
 
-public struct XMBResolvedParams {
+public struct XMBResolvedParams: Equatable {
     // BACKGROUND.mnu
     public var bgColor1: SIMD3<Float> = SIMD3<Float>(1.0, 1.0, 1.0)
     public var bgColor2: SIMD3<Float> = SIMD3<Float>(1.0, 1.0, 1.0)
