@@ -165,14 +165,32 @@ static inline float3 hsv2rgb_ps3(float3 hsv) {
     return float3(v, p, q);
 }
 
-static inline float2 quintic_tex_uv(float2 uv, float2 dims) {
-    // Exact quintic B-spline / Perlin-style texel smoothing from back_colours0.fpo (0x030..0x210):
-    // p = uv * (64, 32) + 0.5; i = floor(p); f = p - i; f = f^3 * (f * (f * 6 - 15) + 10)
-    float2 p = uv * dims + 0.5;
+// Smoothing of the wallpapers (user request: «добавь сглаживание у всех обоев, сейчас они немного искажаются»).
+// A 64 x 32 texture covers the whole screen (one texel ≈ 40 x 45 px at 2560 x 1440). The firmware's quintic UV trick
+// (`back_colours0.fpo`: p = uv * size + 0.5, f = f^3 (f (6 f - 15) + 10)) flattens the slope at every texel centre, so
+// a smooth gradient turned into a grid of 64 x 32 soft terraces. A cubic B-spline is smooth everywhere (C2, no
+// plateaus, no ringing, never brighter or darker than the texels): 4 bilinear taps (Sigg & Hadwiger, GPU Gems 2,
+// ch. 20) instead of 16 texel reads. Needs a linear, clamp-to-edge sampler (the edge texels extend outward).
+static inline float3 wallpaper_bspline(texture2d<float> tex, sampler linearClamp, float2 uv) {
+    float2 size = float2(float(tex.get_width()), float(tex.get_height()));
+    float2 p = uv * size - 0.5;            // texel space: texel k is centred on k
     float2 i = floor(p);
     float2 f = p - i;
-    float2 smoothF = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    return (i + smoothF - 0.5) / dims;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+    float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) * (1.0 / 6.0);   // weights of texels i - 1 … i + 2
+    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) * (1.0 / 6.0);
+    float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * (1.0 / 6.0);
+    float2 w3 = f3 * (1.0 / 6.0);
+    float2 g0 = w0 + w1;                   // ≥ 1/6, so the divisions are safe
+    float2 g1 = w2 + w3;
+    float2 uv0 = (i - 0.5 + w1 / g0) / size;   // one bilinear tap between texels i - 1 and i
+    float2 uv1 = (i + 1.5 + w3 / g1) / size;   // … and one between i + 1 and i + 2
+    float3 c00 = tex.sample(linearClamp, float2(uv0.x, uv0.y)).rgb;
+    float3 c10 = tex.sample(linearClamp, float2(uv1.x, uv0.y)).rgb;
+    float3 c01 = tex.sample(linearClamp, float2(uv0.x, uv1.y)).rgb;
+    float3 c11 = tex.sample(linearClamp, float2(uv1.x, uv1.y)).rgb;
+    return g0.y * (g0.x * c00 + g1.x * c10) + g1.y * (g0.x * c01 + g1.x * c11);
 }
 
 // Configurator hue rotation (turns) through the PS3 HSV curve.
@@ -316,9 +334,10 @@ static float4 ps3_background_color(
 
     // Mode 0: the original firmware wallpapers (`lines.qrc.ori` `textures/month_bg/rgb|night/01..12.dds`, 64 x 32),
     // shown as they are: the month's day texture and its night texture cross-faded by the time of day
-    // (`nightDayBlend`: 1 = day, 0 = night) and into the next month (`monthBlend`), with the exact quintic texel
-    // smoothing of `back_colours0.fpo`. Night textures are flipped on load (`XMBWallpaperLoader`), so their light part
-    // is at the bottom; day textures are uploaded unchanged. No relighting: one of the 24 variants
+    // (`nightDayBlend`: 1 = day, 0 = night) and into the next month (`monthBlend`), smoothed with a cubic B-spline
+    // (`wallpaper_bspline`). Night textures and day 08 are flipped on load (`XMBWallpaperLoader`): the light part of
+    // the night ones is at the bottom, that of day 08 at the top; the other day textures are uploaded unchanged.
+    // No relighting: one of the 24 variants
     // (`XMBColorMode.wallpaper`) is exactly its texture (+ the configurator's `background.brightness/saturation`);
     // the only addition is the user's two glows over the light (day) textures (`day_wallpaper_glow`).
     // Pure-black presets (`black` / `coldboot1`, where `vgrad` is `0,0,0`): fast-return pitch black!
@@ -326,17 +345,27 @@ static float4 ps3_background_color(
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    float2 smoothUV = quintic_tex_uv(uv, float2(64.0, 32.0));
-    float3 dayBase = mix(monthDay1.sample(linearClamp, smoothUV).rgb,
-                         monthDay2.sample(linearClamp, smoothUV).rgb, bg.monthBlend);
-    // The light (day) wallpapers carry the user's glows; they fade with the day texture (`nightDayBlend`)
-    if (bg.nightDayBlend > 0.0) {
+    // Only textures with a weight are read (uniform branches, same result as mixing all four): one texture in a
+    // wallpaper variant, up to four while the month or the time of day cross-fades.
+    float dayWeight = saturate(bg.nightDayBlend);
+    float3 dayBase = float3(0.0);
+    float3 nightBase = float3(0.0);
+    if (dayWeight > 0.0) {
+        dayBase = wallpaper_bspline(monthDay1, linearClamp, uv);
+        if (bg.monthBlend > 0.0) {
+            dayBase = mix(dayBase, wallpaper_bspline(monthDay2, linearClamp, uv), bg.monthBlend);
+        }
+        // The light (day) wallpapers carry the user's glows; they fade with the day texture (`nightDayBlend`)
         dayBase = day_wallpaper_glow(dayBase, uv, glowTop, glowBottom, linearClamp);
     }
-    float3 nightBase = mix(monthNight1.sample(linearClamp, smoothUV).rgb,
-                           monthNight2.sample(linearClamp, smoothUV).rgb, bg.monthBlend);
+    if (dayWeight < 1.0) {
+        nightBase = wallpaper_bspline(monthNight1, linearClamp, uv);
+        if (bg.monthBlend > 0.0) {
+            nightBase = mix(nightBase, wallpaper_bspline(monthNight2, linearClamp, uv), bg.monthBlend);
+        }
+    }
 
-    float3 finalBg = mix(nightBase, dayBase, saturate(bg.nightDayBlend)) * in.vgrad;
+    float3 finalBg = mix(nightBase, dayBase, dayWeight) * in.vgrad;
     return float4(max(finalBg, 0.0), 1.0);
 }
 

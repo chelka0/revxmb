@@ -244,12 +244,15 @@ public enum XMBConfigSelfTest {
         }
 
         // 14. The 24 original wallpapers (`textures/month_day|month_night/01..12.png`): every texture loads (64 × 32), day
-        //     textures are uploaded exactly as stored, night textures flipped (light part at the bottom of the screen);
-        //     every variant survives the theme round trip and puts only its own texture on screen.
+        //     textures are uploaded exactly as stored except day 08, which is flipped (light part at the top, user
+        //     request), night textures are flipped (light part at the bottom of the screen); every variant survives the
+        //     theme round trip and puts only its own texture on screen.
         var wallpaperNote: String?
         if let resources = XMBResourceLocator.resourcesDirectory() {
             var loaded = 0
             var lightAtBottom = 0
+            var flippedDays: [Int] = []
+            var day08LightAtTop = false
             for wallpaper in XMBWallpaper.all {
                 let url = resources.appendingPathComponent(wallpaper.resourcePath)
                 guard let stored = XMBWallpaperLoader.decodePNG(url: url),
@@ -263,15 +266,27 @@ public enum XMBConfigSelfTest {
                 let half = uploaded.height / 2
                 let top = uploaded.meanLuminance(rows: 0..<half)
                 let bottom = uploaded.meanLuminance(rows: half..<uploaded.height)
+                if wallpaper.flipsVertically {
+                    check(uploaded == stored.flippedVertically(), "wallpaper \(wallpaper.id) is not flipped on upload")
+                } else {
+                    check(uploaded == stored, "wallpaper \(wallpaper.id) changed on upload")
+                }
+                let shares = "(top " + String(format: "%.3f", top) + ", bottom " + String(format: "%.3f", bottom) + ")"
                 if wallpaper.isNight {
-                    check(uploaded == stored.flippedVertically(), "night wallpaper \(wallpaper.id) is not flipped on upload")
-                    check(bottom > top, "night wallpaper \(wallpaper.id): light part not at the bottom (top "
-                            + String(format: "%.3f", top) + ", bottom " + String(format: "%.3f", bottom) + ")")
+                    check(wallpaper.flipsVertically, "night wallpaper \(wallpaper.id) is not flipped")
+                    check(bottom > top, "night wallpaper \(wallpaper.id): light part not at the bottom \(shares)")
                     if bottom > top {
                         lightAtBottom += 1
                     }
                 } else {
-                    check(uploaded == stored, "day wallpaper \(wallpaper.id) changed on upload")
+                    if wallpaper.flipsVertically {
+                        flippedDays.append(wallpaper.month)
+                    }
+                    if wallpaper.month == 8 {
+                        // «переверни month_day: 08»: stored dark at the top, shown with the light part at the top
+                        check(top > bottom, "day wallpaper 08: light part not at the top after the flip \(shares)")
+                        day08LightAtTop = top > bottom
+                    }
                 }
 
                 let theme = wallpaper.theme()
@@ -324,8 +339,11 @@ public enum XMBConfigSelfTest {
             } else {
                 check(false, "day glows missing: \(XMBDayGlow.topResourcePath), \(XMBDayGlow.bottomResourcePath)")
             }
+            check(flippedDays == [8], "flipped day wallpapers \(flippedDays), expected only 08")
+            let dayFlipNote = flippedDays == [8] && day08LightAtTop
+                ? "day 08 flipped (light part at the top), the other 11 day ones as stored" : "day 08 NOT flipped"
             wallpaperNote = "Wallpapers: \(loaded) of 24 original textures loaded (64×32), night ones flipped "
-                + "with the light part at the bottom: \(lightAtBottom) of 12; \(glowNote)."
+                + "with the light part at the bottom: \(lightAtBottom) of 12; \(dayFlipNote); \(glowNote)."
         } else {
             check(false, "resources directory not found: the 24 wallpapers cannot be checked")
         }

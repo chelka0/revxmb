@@ -7,9 +7,10 @@ import Foundation
 // written by `scripts/extract_xmb_resources.py`).
 //
 // The background pass (`ps3_background_color`, mode 0, `XMBShaders.msl`) shows them as they are: stretched over the
-// screen with the firmware's quintic texel smoothing (`back_colours0.fpo`), no relighting. Night textures are stored
-// with their light part at the top; they are flipped on load so the light part is at the bottom of the screen (as the
-// user asked). Day textures are uploaded unchanged.
+// screen and smoothed with a cubic B-spline (`wallpaper_bspline`; the firmware's quintic texel trick left a visible grid
+// of terraces), no relighting. Night textures are stored with their light part at the top; they are flipped on load so
+// the light part is at the bottom of the screen (as the user asked). Day 08 is flipped too (light part at the top, as
+// the user asked); the other day textures are uploaded unchanged.
 //
 // Every one of the 24 is a wallpaper variant of its own (`XMBColorMode.wallpaper`); the theme stores it in the existing
 // `month` + `timeOfDay` keys (`night` = night texture), so `.osxmb` files stay version 2.
@@ -47,8 +48,10 @@ public struct XMBWallpaper: Hashable, Identifiable {
     }
 
     /// Night textures are stored with the light part at the top: flipped on load (light part at the bottom).
+    /// Day 08 is flipped too, at the user's request («переверни month_day: 08»): stored with its light part at the bottom,
+    /// it is shown with the light part at the top. The other day textures are shown as stored.
     public var flipsVertically: Bool {
-        isNight
+        isNight || month == 8
     }
 
     public static let monthNames: [String] = [
@@ -198,7 +201,7 @@ public enum XMBWallpaperLoader {
     }
 }
 
-/// Thumbnails of the 24 wallpapers for the theme pickers (decoded once; night textures flipped like on screen).
+/// Thumbnails of the 24 wallpapers for the theme pickers (decoded once; flipped like on screen: night ones, day 08).
 public final class XMBWallpaperThumbnails {
     public static let shared = XMBWallpaperThumbnails()
 

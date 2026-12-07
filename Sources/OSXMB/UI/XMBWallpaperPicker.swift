@@ -4,7 +4,7 @@ import SwiftUI
 // ============================================================================
 // The 24 original PS3 wallpapers as a 12 × 2 grid: columns = months 01…12, rows = day / night. A click shows that
 // variant as is (`XMBSettings.selectWallpaper` → `XMBColorMode.wallpaper`). Thumbnails are the real textures
-// (`XMBWallpaperThumbnails`), night ones flipped exactly like on screen (light part at the bottom).
+// (`XMBWallpaperThumbnails`), flipped exactly like on screen (night ones: light part at the bottom; day 08: at the top).
 // Used by the menu-bar popover (small cells) and the configurator's background pane (large cells + month numbers).
 // ============================================================================
 
