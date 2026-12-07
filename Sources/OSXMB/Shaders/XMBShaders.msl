@@ -176,15 +176,21 @@ fragment float4 background_fragment(
     float2 uv = in.uv;
 
     // Mode: Custom user color with authentic PS3 XMB illumination from bottom-right
+    // (When user chooses pure black `cMax < 0.004`, keep background pitch-black `0,0,0`!)
     if (bg.customColor.w > 0.5) {
+        float cMax = max(bg.customColor.r, max(bg.customColor.g, bg.customColor.b));
+        if (cMax < 0.004) {
+            return float4(0.0, 0.0, 0.0, 1.0);
+        }
         float3 baseHSV = rgb2hsv_ps3(bg.customColor.rgb);
         // PS3 XMB characteristic glow originating in the bottom-right quadrant, deeper tone toward top-left
         float2 d = uv - float2(0.80, 0.82);
         float radial = exp2(-dot(d * float2(1.15, 1.55), d * float2(1.15, 1.55)) * 1.4427);
         float diag = saturate(0.18 + uv.x * 0.44 + uv.y * 0.56);
-        float lum = mix(0.16, 0.94, 0.55 * diag + 0.45 * radial) * mix(0.38, 1.0, bg.nightDayBlend);
+        float lum = cMax * mix(0.16, 0.96, 0.55 * diag + 0.45 * radial) * mix(0.38, 1.0, bg.nightDayBlend);
+        float floorLum = min(cMax * 0.55, bg.nightBrightness * 0.35);
         float sat = saturate(baseHSV.y * mix(1.10, 0.76, radial * 0.65));
-        float3 col = hsv2rgb_ps3(float3(baseHSV.x, sat, max(lum, bg.nightBrightness * 0.35)));
+        float3 col = hsv2rgb_ps3(float3(baseHSV.x, sat, max(lum, floorLum)));
         return float4(col * in.vgrad, 1.0);
     }
 
@@ -221,6 +227,11 @@ fragment float4 background_fragment(
     }
 
     // Mode 0: Classic PS3 Monthly + Time-of-Day Shader (port of back_colours0.fpo)
+    // Pure-black background preset (`black` / `coldboot1` where `vgrad` is `0,0,0`): fast-return pitch black!
+    if (max(in.vgrad.r, max(in.vgrad.g, in.vgrad.b)) < 0.004) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
     // Note: Day DDS maps have bright lower-right at (x=1, y=1), while Night DDS maps are stored OpenGL bottom-up (bright at y=0 -> flip Y!)
     float2 smoothDayUV = quintic_tex_uv(uv, float2(64.0, 32.0));
     float2 smoothNightUV = quintic_tex_uv(float2(uv.x, 1.0 - uv.y), float2(64.0, 32.0));
@@ -459,72 +470,104 @@ fragment float4 wave_fragment(
     float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
     float specVal = specContribution * falloffFac * vEdge * u.radianceGain;
 
-    // Exact `LinesController.vpo` + `LinesControllerQuin.fpo` horizontal tint (`abs(hgradcol) * wave_val`),
-    // paired with pearlescent dielectric white clearcoat highlight (`mix(hgradCol, white, 0.78)`) for wet gloss:
-    float3 hgradCol = abs(mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenX));
-    float3 glassHighlightTint = mix(hgradCol, float3(1.0, 1.0, 1.0), 0.78);
-    float causticWhiteness = saturate(fl.r * 0.46 + glassCausticLine * 0.38);
-    float3 baseTint = mix(hgradCol, glassHighlightTint, causticWhiteness);
-    float3 hdrWave = max(waveVal * baseTint + specVal * glassHighlightTint, 0.0);
+    // Output neutral linear HDR wave energy (`waveVal = rim/caustic/body`, `specVal = clearcoat gloss`)
+    // into `.rg` so `wave_only_composite_fragment` can optically tint the wave against the live underlying
+    // background color (e.g. red background -> medium-pinkish glass wave; pure black -> PS3 steel-blue wave)!
+    float3 hgradRaw = abs(mix(u.hgradLeft.rgb, u.hgradRight.rgb, in.screenX));
+    float hgradPeak = max(hgradRaw.r, max(hgradRaw.g, hgradRaw.b));
+    // Note: in PS3 `black` / `coldboot1` presets `hgrad` is `(0,0,0)` in `BACKGROUND.mnu`; normalize to `0.90`
+    // so the wave stays visible on a pitch-black background (`image-3,4,8,9`)!
+    float hgradScale = (hgradPeak > 0.05) ? clamp(hgradPeak, 0.78, 1.15) : 0.90;
 
-    // Self-attenuating optical overlap alpha (`aOverlap`):
-    // Paired with pipeline blend `dst = dst * (1 - aOverlap) + hdrWave`, front-facing hollow interiors have
-    // ~0 alpha (100% crystal-clear dark glass!), while 2–3 intersecting glossy crests attenuate each other
-    // smoothly so crossings never blow out to flat white!
-    float totalEnergy = waveVal + specVal;
+    float outBodyRim = waveVal * hgradScale;
+    float outSpec = specVal * hgradScale;
+
+    // Self-attenuating optical overlap alpha (`aOverlap`) keeps hollow interiors crystal-clear
+    // while smoothly compressing 2–3 overlapping crests!
+    float totalEnergy = outBodyRim + outSpec;
     float overlapAlpha = clamp(totalEnergy * 0.56, 0.0, 0.45);
 
-    return float4(hdrWave, overlapAlpha);
+    return float4(outBodyRim, outSpec, totalEnergy, overlapAlpha);
 }
 
 fragment float4 wave_only_composite_fragment(
     FullscreenVarying in [[stage_in]],
     texture2d<float> waveAccumTex [[texture(0)]],
+    texture2d<float> bgTex [[texture(1)]],
     sampler linearClamp [[sampler(0)]]
 ) {
     // Dedicated optical Gaussian/B-spline wave-buffer blur (PS3 720p `LinesEdge.fpo` softness scaled to Retina 4K/5K!):
-    // Sampling `waveAccumTex` with a smooth 13-tap multi-ring kernel softens ONLY the wave's sharp polygon/silhouette
-    // boundaries and fold creases into a plush, thick liquid-glass cushion — while leaving sky & dust particles crisp!
+    // Sampling `waveAccumTex.rg` (`r = body+rim+caustic`, `g = specular clearcoat`) with a smooth 13-tap multi-ring
+    // kernel softens ONLY the wave's sharp polygon/silhouette boundaries into a plush, thick liquid-glass cushion!
     float2 texDims = float2(waveAccumTex.get_width(), waveAccumTex.get_height());
     float2 px = 1.0 / max(texDims, float2(1.0));
-    // Adaptive Retina scale (`1.0` at 1080p -> `2.0` at 4K) so physical blur radius matches PS3 720p softness!
     float resScale = clamp(texDims.y / 1080.0, 1.0, 2.4);
     float2 r1 = px * (1.45 * resScale);
     float2 r2 = px * (3.10 * resScale);
 
-    float3 c0 = waveAccumTex.sample(linearClamp, in.uv).rgb;
+    float2 c0 = waveAccumTex.sample(linearClamp, in.uv).rg;
 
-    // Inner ring (4 diagonal bilinear taps = 16 hardware texels)
-    float3 inner =
-        waveAccumTex.sample(linearClamp, in.uv + float2( r1.x,  r1.y)).rgb +
-        waveAccumTex.sample(linearClamp, in.uv + float2(-r1.x,  r1.y)).rgb +
-        waveAccumTex.sample(linearClamp, in.uv + float2( r1.x, -r1.y)).rgb +
-        waveAccumTex.sample(linearClamp, in.uv + float2(-r1.x, -r1.y)).rgb;
+    float2 inner =
+        waveAccumTex.sample(linearClamp, in.uv + float2( r1.x,  r1.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2(-r1.x,  r1.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2( r1.x, -r1.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2(-r1.x, -r1.y)).rg;
 
-    // Outer ring (4 cardinal + 4 diagonal taps = wide velvety optical halo)
-    float3 outerCard =
-        waveAccumTex.sample(linearClamp, in.uv + float2( r2.x,  0.0)).rgb +
-        waveAccumTex.sample(linearClamp, in.uv + float2(-r2.x,  0.0)).rgb +
-        waveAccumTex.sample(linearClamp, in.uv + float2( 0.0,  r2.y)).rgb +
-        waveAccumTex.sample(linearClamp, in.uv + float2( 0.0, -r2.y)).rgb;
+    float2 outerCard =
+        waveAccumTex.sample(linearClamp, in.uv + float2( r2.x,  0.0)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2(-r2.x,  0.0)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2( 0.0,  r2.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2( 0.0, -r2.y)).rg;
 
     float2 r2d = r2 * 0.70710678;
-    float3 outerDiag =
-        waveAccumTex.sample(linearClamp, in.uv + float2( r2d.x,  r2d.y)).rgb +
-        waveAccumTex.sample(linearClamp, in.uv + float2(-r2d.x,  r2d.y)).rgb +
-        waveAccumTex.sample(linearClamp, in.uv + float2( r2d.x, -r2d.y)).rgb +
-        waveAccumTex.sample(linearClamp, in.uv + float2(-r2d.x, -r2d.y)).rgb;
+    float2 outerDiag =
+        waveAccumTex.sample(linearClamp, in.uv + float2( r2d.x,  r2d.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2(-r2d.x,  r2d.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2( r2d.x, -r2d.y)).rg +
+        waveAccumTex.sample(linearClamp, in.uv + float2(-r2d.x, -r2d.y)).rg;
 
-    // Smooth Gaussian-weighted wave reconstruction (`0.26 + 4*0.115 + 4*0.045 + 4*0.025 = 1.00`)
-    float3 softWave = c0 * 0.26 + inner * 0.115 + outerCard * 0.045 + outerDiag * 0.025;
-    // Extra edge-targeted cushion: where sharp boundary contrast exists, lean even further into the wide blur
-    float3 wideBlur = inner * 0.14 + outerCard * 0.065 + outerDiag * 0.045;
+    float2 softWave = c0 * 0.26 + inner * 0.115 + outerCard * 0.045 + outerDiag * 0.025;
+    float2 wideBlur = inner * 0.14 + outerCard * 0.065 + outerDiag * 0.045;
     float edgeJump = length(c0 - wideBlur);
-    float3 w = max(mix(softWave, wideBlur, smoothstep(0.01, 0.18, edgeJump) * 0.42), 0.0);
+    float2 w = max(mix(softWave, wideBlur, smoothstep(0.01, 0.18, edgeJump) * 0.42), 0.0);
+
+    // Sample the rendered background (`bgTex`) both locally and smoothly across the horizon so the translucent
+    // silk-glass wave inherits a pastel/medium-tinted version of the background hue:
+    // - Example: vivid red background `(1, 0, 0)` -> wave tint is medium-pinkish (`~1.0, 0.50, 0.56`), NEVER raw red!
+    // - Pitch-black background `(0, 0, 0)` -> wave tint smoothly transitions to the authentic PS3 cool steel-blue
+    //   (`~0.76, 0.81, 1.00`, matching `image-3.png`, `image-4.png`, `image-8.png`)!
+    float3 bgLocal = bgTex.sample(linearClamp, in.uv).rgb;
+    float3 bgAmbient =
+        bgTex.sample(linearClamp, clamp(in.uv + float2( 0.12,  0.08), 0.02, 0.98)).rgb * 0.35 +
+        bgTex.sample(linearClamp, clamp(in.uv + float2(-0.10, -0.06), 0.02, 0.98)).rgb * 0.25 +
+        bgTex.sample(linearClamp, float2(mix(in.uv.x, 0.68, 0.45), 0.68)).rgb * 0.40;
+    float3 bgRef = mix(bgLocal, bgAmbient, 0.45);
+
+    float bgPeak = max(bgRef.r, max(bgRef.g, bgRef.b));
+    float3 bgUnit = (bgPeak > 1e-4) ? (bgRef / bgPeak) : float3(1.0);
+    float3 bgHSV = rgb2hsv_ps3(bgUnit);
+
+    // Medium-pastel glass tint for colored backgrounds:
+    // Caps saturation around `0.42..0.48` and lifts white mixing so pure red (`S=1`) becomes medium-pinkish!
+    float pastelSat = saturate(bgHSV.y * 0.46);
+    float3 coloredBodyTint = hsv2rgb_ps3(float3(bgHSV.x, pastelSat, 1.0));
+    coloredBodyTint = mix(coloredBodyTint, float3(1.0, 0.98, 1.0), 0.12);
+    float3 coloredSpecTint = hsv2rgb_ps3(float3(bgHSV.x, saturate(bgHSV.y * 0.24), 1.0));
+
+    // Authentic PS3 cool steel-blue / ice-sapphire wave tint on a completely black background (`image-3,4,8`)!
+    float3 blackBodyTint = float3(0.75, 0.81, 1.00);
+    float3 blackSpecTint = float3(0.85, 0.90, 1.00);
+
+    // Smoothly transition from PS3 cool-blue on pitch-black (`bgPeak < 0.01`) to background-matched pastel tint
+    float hasColorBg = smoothstep(0.008, 0.075, bgPeak);
+    float3 bodyTint = mix(blackBodyTint, coloredBodyTint, hasColorBg);
+    float3 specTint = mix(blackSpecTint, coloredSpecTint, hasColorBg);
+
+    float3 tintedWave = w.x * bodyTint + w.y * specTint;
 
     // Gloss-preserving soft-knee optical glass compression across overlapping wave layers:
-    float peak = max(w.r, max(w.g, w.b));
-    float3 compressed = w / (1.0 + 0.74 * peak + 0.30 * w);
+    float peak = max(tintedWave.r, max(tintedWave.g, tintedWave.b));
+    float3 compressed = tintedWave / (1.0 + 0.72 * peak + 0.28 * tintedWave);
     return float4(compressed, 0.0);
 }
 

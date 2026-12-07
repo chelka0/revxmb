@@ -195,10 +195,10 @@ public final class XMBSharedGPUCore {
             return try? dev.makeRenderPipelineState(descriptor: desc)
         }
 
-        guard let bgPipe = makePipe(vertex: "fs_quad_vertex", fragment: "background_fragment", colorFormat: hdrFormat, sampleCount: msaaSamples),
+        guard let bgPipe = makePipe(vertex: "fs_quad_vertex", fragment: "background_fragment", colorFormat: hdrFormat),
               let wvPipe = makePipe(vertex: "wave_vertex", fragment: "wave_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples),
-              let wcPipe = makePipe(vertex: "fs_quad_vertex", fragment: "wave_only_composite_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples),
-              let ptPipe = makePipe(vertex: "particle_vertex", fragment: "particle_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples),
+              let wcPipe = makePipe(vertex: "fs_quad_vertex", fragment: "wave_only_composite_fragment", colorFormat: hdrFormat, additive: true),
+              let ptPipe = makePipe(vertex: "particle_vertex", fragment: "particle_fragment", colorFormat: hdrFormat, additive: true),
               let glPipe = makePipe(vertex: "fs_quad_vertex", fragment: "glare_extract_fragment", colorFormat: hdrFormat),
               let gbPipe = makePipe(vertex: "fs_quad_vertex", fragment: "gaussian_blur_fragment", colorFormat: hdrFormat),
               let cmPipe = makePipe(vertex: "fs_quad_vertex", fragment: "composite_tonemap_fragment", colorFormat: displayFormat)
@@ -479,9 +479,10 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
     private let core: XMBSharedGPUCore
     private let settings: XMBSettings
 
-    // Per-view offscreen HDR (4x MSAA + resolved wave accum & scene) & Half-Res Bloom render targets
+    // Per-view offscreen HDR (4x MSAA wave + background + resolved scene) & Half-Res Bloom render targets
     private var hdrMsaaTex: MTLTexture?
     private var waveAccumTex: MTLTexture?
+    private var bgSceneTex: MTLTexture?
     private var hdrSceneTex: MTLTexture?
     private var bloomPingTex: MTLTexture?
     private var bloomPongTex: MTLTexture?
@@ -521,6 +522,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         hdrDesc.usage = [.renderTarget, .shaderRead]
         hdrDesc.storageMode = .private
         hdrSceneTex = core.device.makeTexture(descriptor: hdrDesc)
+        bgSceneTex = core.device.makeTexture(descriptor: hdrDesc)
         waveAccumTex = core.device.makeTexture(descriptor: hdrDesc)
 
         if core.hdrSampleCount > 1 {
@@ -573,6 +575,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         ensureRenderTargets(width: width, height: height)
 
         guard let hdrTex = hdrSceneTex,
+              let bgTex = bgSceneTex,
               let waveTex = waveAccumTex,
               let pingTex = bloomPingTex,
               let pongTex = bloomPongTex,
@@ -678,41 +681,52 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         }
 
         // ====================================================================
-        // PASS 1B: Render HDR Scene (Background + Soft-Knee Compressed Waves + Particles)
+        // PASS 1B: Render Dynamic PS3 Background into `bgSceneTex`
+        // ====================================================================
+        let bgPass = MTLRenderPassDescriptor()
+        bgPass.colorAttachments[0].texture = bgTex
+        bgPass.colorAttachments[0].loadAction = .dontCare
+        bgPass.colorAttachments[0].storeAction = .store
+
+        if let bgEnc = cmdBuf.makeRenderCommandEncoder(descriptor: bgPass) {
+            bgEnc.setRenderPipelineState(core.backgroundPipeline)
+            bgEnc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+            bgEnc.setFragmentBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+            bgEnc.setFragmentTexture(core.monthDayTextures[m1 - 1], index: 0)
+            bgEnc.setFragmentTexture(core.monthDayTextures[m2 - 1], index: 1)
+            bgEnc.setFragmentTexture(core.monthNightTextures[m1 - 1], index: 2)
+            bgEnc.setFragmentTexture(core.monthNightTextures[m2 - 1], index: 3)
+            bgEnc.setFragmentSamplerState(core.linearClampSampler, index: 0)
+            bgEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            bgEnc.endEncoding()
+        }
+
+        // Copy rendered background into `hdrSceneTex` so `wave_only_composite_fragment` can simultaneously
+        // sample `bgSceneTex` (to adaptively tint waves into medium-pastel of bg hue, or PS3 steel-blue on black!)
+        // and additively composite onto `hdrSceneTex`.
+        if let blit = cmdBuf.makeBlitCommandEncoder() {
+            blit.copy(from: bgTex, to: hdrTex)
+            blit.endEncoding()
+        }
+
+        // ====================================================================
+        // PASS 1C: Composite Background-Tinted, Blurred Waves + Sparkle Particles onto `hdrSceneTex`
         // ====================================================================
         let hdrPass = MTLRenderPassDescriptor()
-        if core.hdrSampleCount > 1, let msaaTex = hdrMsaaTex {
-            hdrPass.colorAttachments[0].texture = msaaTex
-            hdrPass.colorAttachments[0].resolveTexture = hdrTex
-            hdrPass.colorAttachments[0].loadAction = .clear
-            hdrPass.colorAttachments[0].storeAction = .multisampleResolve
-        } else {
-            hdrPass.colorAttachments[0].texture = hdrTex
-            hdrPass.colorAttachments[0].loadAction = .clear
-            hdrPass.colorAttachments[0].storeAction = .store
-        }
-        hdrPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        hdrPass.colorAttachments[0].texture = hdrTex
+        hdrPass.colorAttachments[0].loadAction = .load
+        hdrPass.colorAttachments[0].storeAction = .store
 
         if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: hdrPass) {
-            // 1. Dynamic PS3 Background
-            enc.setRenderPipelineState(core.backgroundPipeline)
-            enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
-            enc.setFragmentBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
-            enc.setFragmentTexture(core.monthDayTextures[m1 - 1], index: 0)
-            enc.setFragmentTexture(core.monthDayTextures[m2 - 1], index: 1)
-            enc.setFragmentTexture(core.monthNightTextures[m1 - 1], index: 2)
-            enc.setFragmentTexture(core.monthNightTextures[m2 - 1], index: 3)
-            enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-
-            // 2. Soft-Knee Compressed Multi-Layer Wave Composite (prevents junction blowouts!)
+            // 1. Background-Adaptive Tinted & Soft-Blurred Multi-Layer Wave Composite
             enc.setRenderPipelineState(core.waveCompositePipeline)
             enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
             enc.setFragmentTexture(waveTex, index: 0)
+            enc.setFragmentTexture(bgTex, index: 1)
             enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-            // 1C. Fine Iridescent Sparkle Particles
+            // 2. Fine Iridescent Sparkle Particles
             if settings.showParticles && params.particleGlobalAlpha > 0.01 {
                 let pSizeMul = Float(settings.particleSizeMultiplier)
                 var ptUniforms = MetalParticleUniforms(

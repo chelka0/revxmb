@@ -153,7 +153,7 @@ public final class XMBSettings: ObservableObject {
         ("coldboot1", "Coldboot 1 — Загрузка системы"),
         ("coldboot2", "Coldboot 2 — Вход в XMB"),
         ("bright", "Bright — Яркий глянцевый"),
-        ("black", "Black — Темный монохром")
+        ("black", "Black — Черный фон (синеватые волны PS3)")
     ]
 
     private init() {
