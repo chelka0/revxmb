@@ -527,6 +527,69 @@ public enum XMBConfigSelfTest {
             check(false, "presets.json or the self-test dates unavailable: theme changes cannot be checked")
         }
 
+        // 16. Startup animation (`XMBStartupAnimation`, user request): black for 1 s, the waves fade in over 2 s, 1 s of
+        //     waves alone, then the background fades in over 1 s; one clock, started by the first frame.
+        var startupNote: String?
+        do {
+            typealias Startup = XMBStartupAnimation
+            func near(_ a: Float, _ b: Float) -> Bool {
+                abs(a - b) < 1e-6
+            }
+            let keyTimes: [(time: Double, waves: Float, background: Float)] = [
+                (-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (1.0, 0.0, 0.0),  // black
+                (2.0, 0.5, 0.0), (3.0, 1.0, 0.0), (3.5, 1.0, 0.0), (4.0, 1.0, 0.0),  // waves fade in, then alone
+                (4.5, 1.0, 0.5), (5.0, 1.0, 1.0), (60.0, 1.0, 1.0)                   // background fades in
+            ]
+            for key in keyTimes {
+                let levels = Startup.levels(elapsed: key.time)
+                check(near(levels.waves, key.waves) && near(levels.background, key.background),
+                      "startup at \(key.time) s: waves \(levels.waves), background \(levels.background) "
+                        + "(expected \(key.waves), \(key.background))")
+            }
+            check(Startup.levels(elapsed: .nan) == .hidden, "startup at NaN s is not hidden")
+            check(Startup.wavesStart == 1.0 && Startup.backgroundStart == 4.0 && Startup.duration == 5.0,
+                  "startup timeline is not 1 / 4 / 5 s")
+            // 1 ms steps over 0…6 s: never going back, black for the first second, the background only after the hold
+            // and only once the waves are fully shown
+            var previous = XMBStartupLevels.hidden
+            var monotonic = true
+            var blackFirst = true
+            var backgroundAfterHold = true
+            var wavesBeforeBackground = true
+            for step in 0...6000 {
+                let time = Double(step) / 1000.0
+                let levels = Startup.levels(elapsed: time)
+                if levels.waves < previous.waves || levels.background < previous.background {
+                    monotonic = false
+                }
+                if time <= 1.0 && levels != .hidden {
+                    blackFirst = false
+                }
+                if time <= 4.0 && levels.background != 0.0 {
+                    backgroundAfterHold = false
+                }
+                if levels.background > 0.0 && levels.waves != 1.0 {
+                    wavesBeforeBackground = false
+                }
+                previous = levels
+            }
+            check(monotonic, "startup levels go down somewhere")
+            check(blackFirst, "startup: something shows during the first second")
+            check(backgroundAfterHold, "startup: the background shows before 4 s")
+            check(wavesBeforeBackground, "startup: the background fades in before the waves are fully shown")
+            // The clock starts with the first frame; later frames (any display) are timed from it
+            let clock = XMBStartupClock()
+            check(clock.startTime == nil, "startup clock started before the first frame")
+            let first = clock.levels(now: 1000.0)
+            let middle = clock.levels(now: 1002.0)
+            let late = clock.levels(now: 1005.0)
+            check(first == .hidden && near(middle.waves, 0.5) && middle.background == 0.0 && late == .shown
+                    && clock.startTime == 1000.0,
+                  "startup clock: \(first), \(middle), \(late), start \(String(describing: clock.startTime))")
+            startupNote = "Startup: black 0–1 s, waves fade in 1–3 s (0.50 at 2 s), waves alone 3–4 s, "
+                + "background fades in 4–5 s (0.50 at 4.5 s), then fully shown; one clock from the first frame."
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
             if let note = defaultConfigNote {
@@ -536,6 +599,9 @@ public enum XMBConfigSelfTest {
                 print(note)
             }
             if let note = themeNote {
+                print(note)
+            }
+            if let note = startupNote {
                 print(note)
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",

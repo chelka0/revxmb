@@ -34,6 +34,7 @@
   - `Renderer/XMBSplineSimulator.swift` — порт волны прошивки PS3 (§3.1): 19 линий × 19 точек с пружинами, шумом и концами (PPU), решётка FFD `ffd_shader0..3` 8×4×4 → 11×7×7, деформация и бикубическая поверхность `spline.elf`, камера 53°; один лист 513×193 вершины.
   - `Renderer/XMBParticleSystem.swift` — точный порт `particles.elf` (`0x06ed0..0x0724c`) + `PARTICLES.mnu`: 960 (эталон PS3, пул 1920 для плотности до 200 %) 3D-вращающихся зеркальных чешуек-блесток с эмиссией прямо с поверхности B-сплайна, 3-частотной гармонической броуновской турбулентностью (`0.37 / 0.17 / 0.31`), асимметричной кривой жизни и 3-зонным Depth-of-Field (`near` / `middle` / `far`).
   - `Renderer/XMBMetalRenderer.swift` — многопроходный HDR (`rgba16Float`) конвейер Metal.
+  - `Renderer/XMBStartupAnimation.swift` — анимация запуска обоев (§3.7): чистая шкала `XMBStartupAnimation.levels(elapsed:)` (чёрный экран → волны → фон), уровни `XMBStartupLevels`, общие часы `XMBStartupClock` (старт с первого кадра).
   - `Renderer/XMBThemeTransition.swift` — смена темы без скачков (§3.6): `XMBThemeTransition` (одна сцена волны для всех тем, затухание вида за 1 с, плавный свой цвет), `XMBThemeFrame`, `XMBResolvedParams.forTheme` / `blendLook`.
   - `UI/XMBSettingsView.swift` — popover меню-бара (быстрые настройки, привязанные к тем же `settings.tuning.*`, счётчик изменённых параметров, кнопка конфигуратора).
   - `UI/XMBWallpaperPicker.swift` — сетка 12 × 2 (столбцы — месяцы, строки — день/ночь) с миниатюрами настоящих текстур для выбора одного из 24 обоев (popover — в режиме «Оригинальные обои PS3», конфигуратор — всегда в разделе «Фон и тема»).
@@ -112,7 +113,7 @@
 1. **Pass 1A (`waveAccumTex` через 8×/4× MSAA + `[[sample_perspective]]`)**:
    - Волны рисуются в отдельный буфер `waveAccumTex` с **8× аппаратным MSAA** и по-субпиксельной интерполяцией `viewPos3` / `viewNrm3` (`[[sample_perspective]]` = полноценный SSAA на гранях и бликах).
 2. **Pass 1B (`bgSceneTex`)**:
-   - Фон PS3 (оригинальные текстуры месяцев, §3.5) рисуется в `bgSceneTex` и копируется блитом в `hdrSceneTex`. После смены темы `background_fragment` ~1 с подмешивает копию прежнего фона `bgPreviousTex` (вес `BackgroundUniforms.tune.z`, §3.6).
+   - Фон PS3 (оригинальные текстуры месяцев, §3.5) рисуется в `bgSceneTex` и копируется блитом в `hdrSceneTex` (во время анимации запуска композит волн масштабирует эту копию уровнем фона, §3.7). После смены темы `background_fragment` ~1 с подмешивает копию прежнего фона `bgPreviousTex` (вес `BackgroundUniforms.tune.z`, §3.6).
 3. **Pass 1C (`wave_only_composite_fragment` → `hdrSceneTex`)**:
    - **Касательное сглаживание контуров (Tangent Edge-AA) с радиусами `LinesEdge.fpo` (`r1 = 1.30 px`, `r2 = 2.70 px`) + шёлковая вуаль размытия `silkSoftBlur`**: 5-точечная фильтрация вдоль касательной к контуру сглаживает дугу, а лёгкая изотропная вуаль (12% внутри / 20% на контурах) мягко размывает границы волн (см. §3.2).
    - **Адаптивная подкраска волн под оттенок фона**:
@@ -140,6 +141,18 @@
 5. `hgradScale` в `wave_fragment` непрерывен ниже 0.05: переход к пресету `black` и обратно без вспышки волны; в покое значения прежние.
 6. Self-test (п. 15) проверяет: волна бит-в-бит через все 50 смен из 51 темы (и контроль: наборы самих тем волну сдвигают), тайминг (1 в начале, 0.5 через 0.5 с, < 0.01 через 0.95 с, ровно новая тема через 1 с), продолжение при смене посреди перехода, часы без перехода, смену месяца, плавный свой цвет.
 
+### 3.7. Анимация запуска обоев (`XMBStartupAnimation.swift`)
+Просьба пользователя: «черный экран 1 сек, далее появление волн (затухание на 2 сек), затем ожидание 1 сек, а потом появление заднего фона (затухание на 1 сек)».
+1. **Шкала** (`XMBStartupAnimation.levels(elapsed:)`, чистая функция): 0–1 с — чёрный экран (оба уровня 0); 1–3 с — волны вместе с блестками проявляются (smoothstep, как смена темы; 0.5 на 2 с); 3–4 с — только волны на чёрном; 4–5 с — проявляется фон (0.5 на 4.5 с); с 5 с — оба уровня ровно 1. До первого кадра, при отрицательном времени и NaN — `hidden`.
+2. **Часы** `XMBStartupClock` живут в `XMBSharedGPUCore` (один на приложение): первый кадр на любом окне обоев запускает анимацию, все экраны отсчитывают от него и проявляются вместе. Анимация играет один раз за запуск: пересборка окон (`rebuildDesktopWindows` — подключение монитора, смена разрешения), сон/пробуждение и блокировка экрана её не повторяют.
+3. **Где применяются уровни** — там, где слои сходятся в `hdrSceneTex`, а не в `bgSceneTex`: оттенок волн и цвет блесток «как у волн» читают `bgSceneTex`, поэтому он не затемняется никогда — волны сразу появляются в своём итоговом цвете на чёрном.
+   - Фон: копия `bgSceneTex` в `hdrSceneTex` масштабируется через blend color пайплайна композита волн (`destinationRGBBlendFactor = .blendColor`, `setBlendColor(уровень фона)` перед каждой отрисовкой этим пайплайном — цвет по умолчанию 0!).
+   - Волны и блестки: `wave_only_composite_fragment` и `particle_fragment` умножают свой вклад на `startup.levels.x`.
+   - Glare: `glare_extract_fragment` вычитает фон с тем же уровнем (`bgLight · levels.y`), чтобы свечение волн считалось верно.
+   - Тонмаппинг: дизеринг масштабируется `max(levels)`, поэтому чёрная секунда — ровно (0, 0, 0).
+   - При уровнях 1 все множители ровно 1.0: после анимации кадр бит-в-бит как без неё.
+4. Self-test (п. 16) проверяет ключевые моменты шкалы (0 / 1 / 2 / 3 / 4 / 4.5 / 5 с), монотонность с шагом 1 мс, что фон появляется только после 4 с и только при полностью видимых волнах, и часы (старт с первого кадра).
+
 ---
 
 ## 4. Технические ловушки и правила сборки
@@ -158,10 +171,11 @@
      | `MetalWaveTintUniforms` | `WaveTintUniforms` | 80 (композит волн: buffer 0; `particle_fragment`: buffer 1) |
      | `MetalParticleUniforms` | `ParticleUniforms` | 288 (`look`, `tintColor`, `look2`) |
      | `MetalPostUniforms` | `PostUniforms` | 80 (`waveGlow`, `extra`) |
+     | `MetalStartupUniforms` | `StartupUniforms` | 16 (`levels`: x = волны + блестки, y = фон; композит волн и glare extract: buffer 1, `particle_fragment`: buffer 2, тонмаппинг: buffer 1) |
      | `MetalBlurKernel` | `BlurKernelUniforms` | 272 (`float4` + `float4[16]`, `centerWeight.w` = число активных пар) |
      | `PackedWaveVertex` / `PackedParticleInstance` | `WaveVertex` / `ParticleInstance` | 48 / 48 |
    - При изменении любой структуры обновляйте одновременно Swift-поле, MSL-поле, `static_assert` и ожидаемый размер в `uniformLayoutReport`.
-   - После успешного завершения workflow (`gh run watch <id> --exit-status`) обязательно подтяните коммит CI со свежим архивом `release/OSXMB-macOS-universal.zip` и `.sha256`: `git fetch origin && git merge --ff-only origin/<текущая_ветка>` (у рабочей ветки может не быть upstream — тогда `git pull --ff-only` молча отвечает «Already up to date»). Строки самотеста (`Firmware wave: …`, `Default config: …`, `Wallpapers: …`, `Theme changes: …`) видны в аннотациях `gh run watch`.
+   - После успешного завершения workflow (`gh run watch <id> --exit-status`) обязательно подтяните коммит CI со свежим архивом `release/OSXMB-macOS-universal.zip` и `.sha256`: `git fetch origin && git merge --ff-only origin/<текущая_ветка>` (у рабочей ветки может не быть upstream — тогда `git pull --ff-only` молча отвечает «Already up to date»). Строки самотеста (`Firmware wave: …`, `Default config: …`, `Wallpapers: …`, `Theme changes: …`, `Startup: …`) видны в аннотациях `gh run watch`.
 3. **Локальная сборка на Mac**:
    ```bash
    ./scripts/build_app.sh --universal

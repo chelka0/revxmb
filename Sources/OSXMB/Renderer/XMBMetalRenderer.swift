@@ -78,6 +78,11 @@ private struct MetalPostUniforms {
     var extra: SIMD4<Float>    // x = final `LinesEdge.fpo` smoothing multiplier (tonemap pass), yzw = reserved
 }
 
+/// Matches `StartupUniforms` in `XMBShaders.msl` (16 bytes): levels of the startup animation (`XMBStartupAnimation`).
+private struct MetalStartupUniforms {
+    var levels: SIMD4<Float>   // x = waves + sparkles, y = background, zw = 0
+}
+
 /// Matches `BlurKernelUniforms` in `XMBShaders.msl` (272 bytes): ripple-free chromatic Gaussian glare kernel.
 /// `centerWeight.w` = number of active shared tap pairs (8 for the PS3 look, up to 16 for a wider configurator glow).
 private struct MetalBlurKernel {
@@ -122,6 +127,8 @@ public final class XMBSharedGPUCore {
     fileprivate let noiseTex: MTLTexture
     fileprivate let iridescentTex: MTLTexture
     fileprivate let pointTex: MTLTexture
+    /// Startup animation (black → waves → background), one clock for all displays (`XMBStartupAnimation`)
+    fileprivate let startupClock = XMBStartupClock()
 
     // Presets
     public let presetBundle: XMBPresetBundle
@@ -213,6 +220,7 @@ public final class XMBSharedGPUCore {
             fragment: String,
             colorFormat: MTLPixelFormat,
             additive: Bool = false,
+            destinationScaledByBlendColor: Bool = false,
             sampleCount: Int = 1,
             perSampleShading: Bool = false
         ) -> MTLRenderPipelineState? {
@@ -233,13 +241,18 @@ public final class XMBSharedGPUCore {
                 desc.colorAttachments[0].destinationRGBBlendFactor = .one
                 desc.colorAttachments[0].sourceAlphaBlendFactor = .one
                 desc.colorAttachments[0].destinationAlphaBlendFactor = .one
+                if destinationScaledByBlendColor {
+                    // `src + dst × blendColor`: the encoder's blend colour scales what is already in the target
+                    // (the startup animation's background level; 1 = plain additive, exactly)
+                    desc.colorAttachments[0].destinationRGBBlendFactor = .blendColor
+                }
             }
             return try? dev.makeRenderPipelineState(descriptor: desc)
         }
 
         guard let bgPipe = makePipe(vertex: "fs_quad_vertex", fragment: "background_fragment", colorFormat: hdrFormat),
               let wvPipe = makePipe(vertex: "wave_vertex", fragment: "wave_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples, perSampleShading: true),
-              let wcPipe = makePipe(vertex: "fs_quad_vertex", fragment: "wave_only_composite_fragment", colorFormat: hdrFormat, additive: true),
+              let wcPipe = makePipe(vertex: "fs_quad_vertex", fragment: "wave_only_composite_fragment", colorFormat: hdrFormat, additive: true, destinationScaledByBlendColor: true),
               let ptPipe = makePipe(vertex: "particle_vertex", fragment: "particle_fragment", colorFormat: hdrFormat, additive: true),
               let glPipe = makePipe(vertex: "fs_quad_vertex", fragment: "glare_extract_fragment", colorFormat: hdrFormat),
               let gbPipe = makePipe(vertex: "fs_quad_vertex", fragment: "gaussian_blur_fragment", colorFormat: hdrFormat),
@@ -606,7 +619,13 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         let aspect = Float(size.width / max(size.height, 1.0))
 
         // Advance shared PS3 SPU `spline.elf` + particle simulation once for this frame timestamp
-        core.stepSimulationIfNeeded(now: CACurrentMediaTime(), aspect: aspect, settings: settings)
+        let frameTime = CACurrentMediaTime()
+        core.stepSimulationIfNeeded(now: frameTime, aspect: aspect, settings: settings)
+
+        // Startup animation (the first frame on any display starts it): black 1 s → waves fade in 2 s → 1 s →
+        // background fades in 1 s. Applied where the layers meet in `hdrSceneTex`; `bgSceneTex` stays unfaded.
+        let startup = core.startupClock.levels(now: frameTime)
+        var startupUniforms = MetalStartupUniforms(levels: SIMD4<Float>(startup.waves, startup.background, 0.0, 0.0))
 
         // Theme of this frame (shared by all displays): `look` = waves / sparkles / HDR, eased for ~1 s after a theme
         // change; `target` + `background` = the current theme exactly (background pass, cross-faded below);
@@ -760,7 +779,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
 
         // Copy rendered background into `hdrSceneTex` so `wave_only_composite_fragment` can simultaneously
         // sample `bgSceneTex` (to adaptively tint waves into medium-pastel of bg hue, or PS3 steel-blue on black!)
-        // and additively composite onto `hdrSceneTex`.
+        // and additively composite onto `hdrSceneTex` (scaling the copy by the startup background level on the way).
         if let blit = cmdBuf.makeBlitCommandEncoder() {
             blit.copy(from: bgTex, to: hdrTex)
             blit.endEncoding()
@@ -777,8 +796,13 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: hdrPass) {
             // 1. Background-Adaptive Tinted & Soft-Blurred Multi-Layer Wave Composite
             enc.setRenderPipelineState(core.waveCompositePipeline)
+            // `hdr = waves × startup.waves + background × startup.background` (destination factor = blend colour;
+            // must be set for every draw with this pipeline — the default blend colour is 0)
+            let bgLevel = startup.background
+            enc.setBlendColor(red: bgLevel, green: bgLevel, blue: bgLevel, alpha: 1.0)
             enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
             enc.setFragmentBytes(&tintUniforms, length: MemoryLayout<MetalWaveTintUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&startupUniforms, length: MemoryLayout<MetalStartupUniforms>.stride, index: 1)
             enc.setFragmentTexture(waveTex, index: 0)
             enc.setFragmentTexture(bgTex, index: 1)
             enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
@@ -834,6 +858,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setVertexBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 1)
                 enc.setFragmentBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 0)
                 enc.setFragmentBytes(&tintUniforms, length: MemoryLayout<MetalWaveTintUniforms>.stride, index: 1)
+                enc.setFragmentBytes(&startupUniforms, length: MemoryLayout<MetalStartupUniforms>.stride, index: 2)
                 enc.setFragmentTexture(core.iridescentTex, index: 0)
                 enc.setFragmentTexture(core.pointTex, index: 1)
                 enc.setFragmentTexture(bgTex, index: 2)
@@ -893,6 +918,8 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setRenderPipelineState(core.glareExtractPipeline)
                 enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
                 enc.setFragmentBytes(&extractPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
+                // the background in `hdrSceneTex` carries the startup level: subtract it at the same level
+                enc.setFragmentBytes(&startupUniforms, length: MemoryLayout<MetalStartupUniforms>.stride, index: 1)
                 enc.setFragmentTexture(hdrTex, index: 0)
                 enc.setFragmentTexture(bgTex, index: 1)
                 enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
@@ -956,6 +983,8 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             enc.setRenderPipelineState(core.compositePipeline)
             enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
             enc.setFragmentBytes(&finalPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
+            // startup levels scale the anti-banding dither (the black second stays exactly black)
+            enc.setFragmentBytes(&startupUniforms, length: MemoryLayout<MetalStartupUniforms>.stride, index: 1)
             enc.setFragmentTexture(hdrTex, index: 0)
             enc.setFragmentTexture(pingTex, index: 1)
             enc.setFragmentTexture(core.noiseTex, index: 2)
@@ -1107,6 +1136,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             ("WaveTintUniforms", MemoryLayout<MetalWaveTintUniforms>.stride, 80),
             ("ParticleUniforms", MemoryLayout<MetalParticleUniforms>.stride, 288),
             ("PostUniforms", MemoryLayout<MetalPostUniforms>.stride, 80),
+            ("StartupUniforms", MemoryLayout<MetalStartupUniforms>.stride, 16),
             ("BlurKernelUniforms", MemoryLayout<MetalBlurKernel>.stride, 272),
             ("WaveVertex", MemoryLayout<XMBSplineSimulator.PackedWaveVertex>.stride, 48),
             ("ParticleInstance", MemoryLayout<XMBParticleSystem.PackedParticleInstance>.stride, 48)
