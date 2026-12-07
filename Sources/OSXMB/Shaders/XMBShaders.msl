@@ -104,11 +104,13 @@ struct PostUniforms {
     float4 extra;           // x = final `LinesEdge.fpo` smoothing multiplier (tonemap pass), yzw = reserved
 };
 
-// Startup animation (`XMBStartupAnimation`: black 1 s → waves fade in 2 s → 1 s → background fades in 1 s). Applied
-// where the layers meet in `hdrSceneTex`: waves / sparkles × `levels.x` here, the copied background × `levels.y` via the
-// blend colour of the wave composite pass. `bgSceneTex` is never faded (the wave tint keeps its final colour).
-struct StartupUniforms {
-    float4 levels;          // x = waves + sparkles, y = background, zw = 0
+// Startup and shutdown animations.
+// Startup (`XMBStartupAnimation`: black 1 s → waves fade in 2 s → 1 s → background fades in 1 s) acts where the layers
+// meet in `hdrSceneTex`: waves / sparkles × `levels.x`, the copied background × `levels.y` via the blend colour of the
+// wave composite pass. `bgSceneTex` is never faded (the wave tint keeps its final colour).
+// Shutdown (`XMBShutdownAnimation`: fade to black 2 s, then the window fades out 1 s): the final pass × `levels.z`.
+struct LifecycleUniforms {
+    float4 levels;          // x = waves + sparkles, y = background (startup), z = whole picture (shutdown), w = 0
 };
 
 // Ripple-free chromatic Gaussian kernel for the HDR glare blur (precomputed per frame on the CPU):
@@ -126,7 +128,7 @@ static_assert(sizeof(WaveUniforms) == 112, "WaveUniforms must stay 112 bytes (Sw
 static_assert(sizeof(WaveTintUniforms) == 80, "WaveTintUniforms must stay 80 bytes (Swift MetalWaveTintUniforms)");
 static_assert(sizeof(ParticleUniforms) == 288, "ParticleUniforms must stay 288 bytes (Swift MetalParticleUniforms)");
 static_assert(sizeof(PostUniforms) == 80, "PostUniforms must stay 80 bytes (Swift MetalPostUniforms)");
-static_assert(sizeof(StartupUniforms) == 16, "StartupUniforms must stay 16 bytes (Swift MetalStartupUniforms)");
+static_assert(sizeof(LifecycleUniforms) == 16, "LifecycleUniforms must stay 16 bytes (Swift MetalLifecycleUniforms)");
 static_assert(sizeof(BlurKernelUniforms) == 272, "BlurKernelUniforms must stay 272 bytes (Swift MetalBlurKernel)");
 static_assert(sizeof(WaveVertex) == 48, "WaveVertex must stay 48 bytes (Swift PackedWaveVertex)");
 static_assert(sizeof(ParticleInstance) == 48, "ParticleInstance must stay 48 bytes (Swift PackedParticleInstance)");
@@ -690,7 +692,7 @@ static WaveTintPair wave_tint_at(
 fragment float4 wave_only_composite_fragment(
     FullscreenVarying in [[stage_in]],
     constant WaveTintUniforms &t [[buffer(0)]],
-    constant StartupUniforms &startup [[buffer(1)]],
+    constant LifecycleUniforms &lifecycle [[buffer(1)]],
     texture2d<float> waveAccumTex [[texture(0)]],
     texture2d<float> bgTex [[texture(1)]],
     sampler linearClamp [[sampler(0)]]
@@ -808,7 +810,7 @@ fragment float4 wave_only_composite_fragment(
     float overlapK = t.tint.w;
     float3 compressed = tintedWave / (1.0 + (0.65 * overlapK) * peak + (0.25 * overlapK) * tintedWave);
     // Startup animation: the waves fade in on their own (the background under them is scaled by the blend colour)
-    return float4(compressed * startup.levels.x, 0.0);
+    return float4(compressed * lifecycle.levels.x, 0.0);
 }
 
 // ----------------------------------------------------------------------------
@@ -902,7 +904,7 @@ fragment float4 particle_fragment(
     ParticleVarying in [[stage_in]],
     constant ParticleUniforms &u [[buffer(0)]],
     constant WaveTintUniforms &t [[buffer(1)]],
-    constant StartupUniforms &startup [[buffer(2)]],
+    constant LifecycleUniforms &lifecycle [[buffer(2)]],
     texture2d<float> iridescentTex [[texture(0)]],
     texture2d<float> pointTex [[texture(1)]],
     texture2d<float> bgTex [[texture(2)]],
@@ -970,7 +972,7 @@ fragment float4 particle_fragment(
     }
 
     // Startup animation: the sparkles fade in with the waves
-    float level = startup.levels.x;
+    float level = lifecycle.levels.x;
     return float4(max(color, 0.0) * level, saturate(shape * in.dofParams.y) * level);
 }
 
@@ -982,7 +984,7 @@ fragment float4 particle_fragment(
 fragment float4 glare_extract_fragment(
     FullscreenVarying in [[stage_in]],
     constant PostUniforms &p [[buffer(0)]],
-    constant StartupUniforms &startup [[buffer(1)]],
+    constant LifecycleUniforms &lifecycle [[buffer(1)]],
     texture2d<float> hdrScene [[texture(0)]],
     texture2d<float> bgScene [[texture(1)]],
     sampler linearClamp [[sampler(0)]]
@@ -996,8 +998,8 @@ fragment float4 glare_extract_fragment(
     // the background (`hdrScene - bgScene`) and feed a soft-kneed share of it into the glare chain, so silk crests
     // and luminous boundaries get a gentle halo even on dark backgrounds — without hazing bright backgrounds
     // (the background-only bright pass above keeps its original PS3 threshold & level).
-    // (`hdrScene` holds the background at the startup level `startup.levels.y`, so it is subtracted at that level)
-    float3 bgLight = bgScene.sample(linearClamp, in.uv).rgb * (p.exposure * startup.levels.y);
+    // (`hdrScene` holds the background at the startup level `lifecycle.levels.y`, so it is subtracted at that level)
+    float3 bgLight = bgScene.sample(linearClamp, in.uv).rgb * (p.exposure * lifecycle.levels.y);
     float3 waveLight = max(c - bgLight, 0.0);
     float3 waveSoft = waveLight / (1.0 + waveLight);
     float3 silkGlow = max(waveSoft - p.waveGlow.x, 0.0) * p.waveGlow.y;
@@ -1034,7 +1036,7 @@ fragment float4 gaussian_blur_fragment(
 fragment float4 composite_tonemap_fragment(
     FullscreenVarying in [[stage_in]],
     constant PostUniforms &p [[buffer(0)]],
-    constant StartupUniforms &startup [[buffer(1)]],
+    constant LifecycleUniforms &lifecycle [[buffer(1)]],
     texture2d<float> hdrScene [[texture(0)]],
     texture2d<float> glareTex [[texture(1)]],
     texture2d<float> noiseTex [[texture(2)]],
@@ -1079,7 +1081,8 @@ fragment float4 composite_tonemap_fragment(
     float2 noiseUV = in.position.xy / 64.0 + fract(p.time * float2(0.73, 0.37));
     float3 noise = noiseTex.sample(linearRepeat, noiseUV).rgb - 0.5;
     // (scaled by the startup levels: the black second of the startup animation is exactly black)
-    mapped += noise * (p.gaussianRad.w * saturate(max(startup.levels.x, startup.levels.y)));
+    mapped += noise * (p.gaussianRad.w * saturate(max(lifecycle.levels.x, lifecycle.levels.y)));
 
-    return float4(saturate(mapped), 1.0);
+    // Shutdown animation: the whole picture fades to black (display space, dither included: the end is exactly black)
+    return float4(saturate(mapped) * saturate(lifecycle.levels.z), 1.0);
 }

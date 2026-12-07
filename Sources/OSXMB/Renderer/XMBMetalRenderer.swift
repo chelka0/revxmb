@@ -78,9 +78,10 @@ private struct MetalPostUniforms {
     var extra: SIMD4<Float>    // x = final `LinesEdge.fpo` smoothing multiplier (tonemap pass), yzw = reserved
 }
 
-/// Matches `StartupUniforms` in `XMBShaders.msl` (16 bytes): levels of the startup animation (`XMBStartupAnimation`).
-private struct MetalStartupUniforms {
-    var levels: SIMD4<Float>   // x = waves + sparkles, y = background, zw = 0
+/// Matches `LifecycleUniforms` in `XMBShaders.msl` (16 bytes): levels of the startup animation (`XMBStartupAnimation`)
+/// and of the shutdown animation (`XMBShutdownAnimation`).
+private struct MetalLifecycleUniforms {
+    var levels: SIMD4<Float>   // x = waves + sparkles, y = background (startup), z = whole picture (shutdown), w = 0
 }
 
 /// Matches `BlurKernelUniforms` in `XMBShaders.msl` (272 bytes): ripple-free chromatic Gaussian glare kernel.
@@ -129,6 +130,8 @@ public final class XMBSharedGPUCore {
     fileprivate let pointTex: MTLTexture
     /// Startup animation (black → waves → background), one clock for all displays (`XMBStartupAnimation`)
     fileprivate let startupClock = XMBStartupClock()
+    /// Shutdown animation (fade to black → windows fade out), started by a quit request (`XMBShutdownAnimation`)
+    private let shutdownClock = XMBShutdownClock()
 
     // Presets
     public let presetBundle: XMBPresetBundle
@@ -390,6 +393,19 @@ public final class XMBSharedGPUCore {
         return tex
     }
 
+    // MARK: - Shutdown Animation (`XMBShutdownAnimation`)
+
+    /// Starts the shutdown animation (the picture fades to black, then the windows fade out); a second call keeps the
+    /// first start.
+    public func beginShutdown(now: CFTimeInterval) {
+        shutdownClock.begin(now: now)
+    }
+
+    /// Shutdown state at `now` (`.normal` before `beginShutdown`).
+    public func shutdownLevels(now: CFTimeInterval) -> XMBShutdownLevels {
+        shutdownClock.levels(now: now)
+    }
+
     // MARK: - Per-Frame Simulation Update (deduplicated across multi-display renderers)
 
     fileprivate func stepSimulationIfNeeded(now: CFTimeInterval, aspect: Float, settings: XMBSettings) {
@@ -625,7 +641,11 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         // Startup animation (the first frame on any display starts it): black 1 s → waves fade in 2 s → 1 s →
         // background fades in 1 s. Applied where the layers meet in `hdrSceneTex`; `bgSceneTex` stays unfaded.
         let startup = core.startupClock.levels(now: frameTime)
-        var startupUniforms = MetalStartupUniforms(levels: SIMD4<Float>(startup.waves, startup.background, 0.0, 0.0))
+        // Shutdown animation (after a quit request): the whole picture fades to black in 2 s (final pass)
+        let shutdown = core.shutdownLevels(now: frameTime)
+        var lifecycleUniforms = MetalLifecycleUniforms(
+            levels: SIMD4<Float>(startup.waves, startup.background, shutdown.scene, 0.0)
+        )
 
         // Theme of this frame (shared by all displays): `look` = waves / sparkles / HDR, eased for ~1 s after a theme
         // change; `target` + `background` = the current theme exactly (background pass, cross-faded below);
@@ -802,7 +822,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             enc.setBlendColor(red: bgLevel, green: bgLevel, blue: bgLevel, alpha: 1.0)
             enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
             enc.setFragmentBytes(&tintUniforms, length: MemoryLayout<MetalWaveTintUniforms>.stride, index: 0)
-            enc.setFragmentBytes(&startupUniforms, length: MemoryLayout<MetalStartupUniforms>.stride, index: 1)
+            enc.setFragmentBytes(&lifecycleUniforms, length: MemoryLayout<MetalLifecycleUniforms>.stride, index: 1)
             enc.setFragmentTexture(waveTex, index: 0)
             enc.setFragmentTexture(bgTex, index: 1)
             enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
@@ -858,7 +878,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setVertexBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 1)
                 enc.setFragmentBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 0)
                 enc.setFragmentBytes(&tintUniforms, length: MemoryLayout<MetalWaveTintUniforms>.stride, index: 1)
-                enc.setFragmentBytes(&startupUniforms, length: MemoryLayout<MetalStartupUniforms>.stride, index: 2)
+                enc.setFragmentBytes(&lifecycleUniforms, length: MemoryLayout<MetalLifecycleUniforms>.stride, index: 2)
                 enc.setFragmentTexture(core.iridescentTex, index: 0)
                 enc.setFragmentTexture(core.pointTex, index: 1)
                 enc.setFragmentTexture(bgTex, index: 2)
@@ -919,7 +939,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
                 enc.setFragmentBytes(&extractPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
                 // the background in `hdrSceneTex` carries the startup level: subtract it at the same level
-                enc.setFragmentBytes(&startupUniforms, length: MemoryLayout<MetalStartupUniforms>.stride, index: 1)
+                enc.setFragmentBytes(&lifecycleUniforms, length: MemoryLayout<MetalLifecycleUniforms>.stride, index: 1)
                 enc.setFragmentTexture(hdrTex, index: 0)
                 enc.setFragmentTexture(bgTex, index: 1)
                 enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
@@ -984,7 +1004,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
             enc.setFragmentBytes(&finalPost, length: MemoryLayout<MetalPostUniforms>.stride, index: 0)
             // startup levels scale the anti-banding dither (the black second stays exactly black)
-            enc.setFragmentBytes(&startupUniforms, length: MemoryLayout<MetalStartupUniforms>.stride, index: 1)
+            enc.setFragmentBytes(&lifecycleUniforms, length: MemoryLayout<MetalLifecycleUniforms>.stride, index: 1)
             enc.setFragmentTexture(hdrTex, index: 0)
             enc.setFragmentTexture(pingTex, index: 1)
             enc.setFragmentTexture(core.noiseTex, index: 2)
@@ -1136,7 +1156,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             ("WaveTintUniforms", MemoryLayout<MetalWaveTintUniforms>.stride, 80),
             ("ParticleUniforms", MemoryLayout<MetalParticleUniforms>.stride, 288),
             ("PostUniforms", MemoryLayout<MetalPostUniforms>.stride, 80),
-            ("StartupUniforms", MemoryLayout<MetalStartupUniforms>.stride, 16),
+            ("LifecycleUniforms", MemoryLayout<MetalLifecycleUniforms>.stride, 16),
             ("BlurKernelUniforms", MemoryLayout<MetalBlurKernel>.stride, 272),
             ("WaveVertex", MemoryLayout<XMBSplineSimulator.PackedWaveVertex>.stride, 48),
             ("ParticleInstance", MemoryLayout<XMBParticleSystem.PackedParticleInstance>.stride, 48)

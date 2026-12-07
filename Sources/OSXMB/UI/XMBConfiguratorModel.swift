@@ -44,6 +44,14 @@ public final class XMBConfiguratorWindowController: NSObject, NSWindowDelegate {
         XMBSettings.shared.isComparingToReference = false
         XMBSettings.shared.saveTuningNow()
     }
+
+    /// Hides the window at once (shutdown animation: only the wallpaper stays on screen); the tuning is saved when the
+    /// app terminates.
+    public func hideWindow() {
+        guard let win = window, win.isVisible else { return }
+        XMBSettings.shared.isComparingToReference = false
+        win.orderOut(nil)
+    }
 }
 
 // MARK: - Library Item

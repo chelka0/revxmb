@@ -15,6 +15,9 @@ public final class XMBDesktopWindowManager {
     private var previewSurface: ScreenSurface?
     private var cancellables = Set<AnyCancellable>()
     private var isScreenLockedOrAsleep = false
+    /// The shutdown animation runs: the windows are left alone until the app quits.
+    private var isShuttingDown = false
+    private var shutdownTimers: [Timer] = []
 
     public init() {
         setupNotifications()
@@ -88,6 +91,7 @@ public final class XMBDesktopWindowManager {
     }
 
     @objc private func handleScreenChange() {
+        guard !isShuttingDown else { return }
         rebuildDesktopWindows()
     }
 
@@ -102,6 +106,7 @@ public final class XMBDesktopWindowManager {
     }
 
     private func updatePlaybackState() {
+        guard !isShuttingDown else { return }  // the shutdown animation draws the views itself
         let shouldPauseMTK = isScreenLockedOrAsleep
         for surface in surfaces {
             surface.view.isPaused = shouldPauseMTK
@@ -160,9 +165,71 @@ public final class XMBDesktopWindowManager {
         updatePlaybackState()
     }
 
+    // MARK: - Shutdown Animation (`XMBShutdownAnimation`)
+
+    /// `true` when a wallpaper window is on screen to play the shutdown animation.
+    public var canPlayShutdownAnimation: Bool {
+        !isShuttingDown && !isScreenLockedOrAsleep && XMBSharedGPUCore.shared != nil
+            && surfaces.contains { $0.window.isVisible }
+    }
+
+    /// Shutdown animation of the client: the wallpaper fades to black in 2 s, then the black windows fade out in 1 s
+    /// (the macOS desktop picture shows through); `completion` runs once at the end (the app then quits).
+    /// While AppKit waits for `reply(toApplicationShouldTerminate:)` the run loop is in the modal-panel mode, where the
+    /// views' own draw loop is not guaranteed to run: a timer in the common modes draws them and sets the window alpha.
+    public func playShutdownAnimation(completion: @escaping () -> Void) {
+        guard !isShuttingDown, let core = XMBSharedGPUCore.shared else {
+            completion()
+            return
+        }
+        isShuttingDown = true
+
+        // The preview window is not part of the animation
+        if let preview = previewSurface {
+            preview.view.isPaused = true
+            preview.window.orderOut(nil)
+        }
+        let animated = surfaces.filter { $0.window.isVisible }
+        for surface in animated {
+            surface.view.isPaused = true
+            surface.view.enableSetNeedsDisplay = false
+            surface.window.isOpaque = false  // so the window alpha lets the desktop picture show through
+        }
+        core.beginShutdown(now: CACurrentMediaTime())
+
+        var finished = false
+        let finish: () -> Void = { [weak self] in
+            guard !finished else { return }
+            finished = true
+            self?.shutdownTimers.forEach { $0.invalidate() }
+            self?.shutdownTimers.removeAll()
+            completion()
+        }
+        let frameTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
+            let levels = core.shutdownLevels(now: CACurrentMediaTime())
+            for surface in animated {
+                surface.window.alphaValue = CGFloat(levels.window)
+                if levels.window > 0.0 {
+                    surface.view.draw()
+                }
+            }
+            if levels.finished {
+                finish()
+            }
+        }
+        // Safety net: quit even if the frame timer stalls
+        let safetyTimer = Timer(timeInterval: XMBShutdownAnimation.duration + 2.0, repeats: false) { _ in
+            finish()
+        }
+        shutdownTimers = [frameTimer, safetyTimer]
+        RunLoop.main.add(frameTimer, forMode: .common)
+        RunLoop.main.add(safetyTimer, forMode: .common)
+    }
+
     // MARK: - Standalone Preview Window (useful for testing or windowed inspection)
 
     public func togglePreviewWindow() {
+        guard !isShuttingDown else { return }
         if let existing = previewSurface {
             if existing.window.isVisible {
                 existing.window.orderOut(nil)

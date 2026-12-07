@@ -23,8 +23,8 @@
 - `scripts/gen_config_reference.py` — генерирует из реестра `XMBTuning.swift` справочник `docs/CONFIG_REFERENCE.md` и проверяет, что `configs/OG XMB.osxmb` совпадает со значениями по умолчанию (иначе завершается с ошибкой); перезапускайте после изменения параметров или значений по умолчанию.
 - `configs/OG XMB.osxmb` — конфиг по умолчанию: файл пользователя, хранится **байт-в-байт как прислан** (никогда не перегенерируется и не «нормализуется»). `XMBTuning()` обязан совпадать с ним значение в значение — это проверяют `gen_config_reference.py` и `OSXMB --selftest --default-config` в CI.
 - `Sources/OSXMB/`:
-  - `App/OSXMBApp.swift` — точка входа (`--selftest`, `--configurator`, `--window`), `NSStatusItem` в меню-баре, popover настроек, окно конфигуратора, открытие `*.osxmb` из Finder (`application(_:open:)`), меню Edit для ⌘C/⌘V/⌘Z в текстовых полях.
-  - `App/XMBDesktopWindowManager.swift` — управление desktop-level `MTKView`-окнами по всем `NSScreen` и реакция на смену экранов / сна.
+  - `App/OSXMBApp.swift` — точка входа (`--selftest`, `--configurator`, `--window`), `NSStatusItem` в меню-баре, popover настроек, окно конфигуратора, открытие `*.osxmb` из Finder (`application(_:open:)`), меню Edit для ⌘C/⌘V/⌘Z в текстовых полях. Выход через `applicationShouldTerminate` (анимация завершения, §3.8).
+  - `App/XMBDesktopWindowManager.swift` — управление desktop-level `MTKView`-окнами по всем `NSScreen` и реакция на смену экранов / сна; проигрывает анимацию завершения (`playShutdownAnimation`, §3.8).
   - `Config/XMBPresets.swift` — загрузка и интерполяция оригинальных параметров `BACKGROUND.mnu`, `HDR.mnu`, `LINE1.mnu`, `PARTICLES.mnu`, `PARTICLES_SPE.mnu`.
   - `Config/XMBSettings.swift` — `ObservableObject`-настройки (`UserDefaults`): режим цвета (Авто по дате/времени PS3, **24 оригинальных обоев `wallpaper`** — месяц + день/ночь, `selectedWallpaper` / `selectWallpaper`, месяц `01..12` и время суток `yoake/day/higure/night`, 10 оригинальных пресетов `lines.qrc`, свой цвет), **`tuning: XMBTuning`** (все параметры вида, debounce-сохранение как JSON `*.osxmb` в ключ `visualTuning.v1`, миграция старых ключей popover), `tuningName`, `includeThemeInConfig`, A/B-сравнение `isComparingToReference` / `effectiveTuning`, FPS (`30/60/120`), автозапуск.
   - `Config/XMBTuning.swift` — модель конфигуратора: 76 полей (значения по умолчанию = конфиг OG XMB один в один), `engineIdentity` (точная прошивка: все 76 полей заданы явно, множители 1.0), реестр `XMBTuning.specs` (ключ файла, группа, раздел, диапазон, шаг, формат), `sanitize()`, сброс, 12 готовых стилей `builtInPresets`.
@@ -35,6 +35,7 @@
   - `Renderer/XMBParticleSystem.swift` — точный порт `particles.elf` (`0x06ed0..0x0724c`) + `PARTICLES.mnu`: 960 (эталон PS3, пул 1920 для плотности до 200 %) 3D-вращающихся зеркальных чешуек-блесток с эмиссией прямо с поверхности B-сплайна, 3-частотной гармонической броуновской турбулентностью (`0.37 / 0.17 / 0.31`), асимметричной кривой жизни и 3-зонным Depth-of-Field (`near` / `middle` / `far`).
   - `Renderer/XMBMetalRenderer.swift` — многопроходный HDR (`rgba16Float`) конвейер Metal.
   - `Renderer/XMBStartupAnimation.swift` — анимация запуска обоев (§3.7): чистая шкала `XMBStartupAnimation.levels(elapsed:)` (чёрный экран → волны → фон), уровни `XMBStartupLevels`, общие часы `XMBStartupClock` (старт с первого кадра).
+  - `Renderer/XMBShutdownAnimation.swift` — анимация завершения клиента (§3.8): шкала `XMBShutdownAnimation.levels(elapsed:)` (затухание в чёрный → окна гаснут → выход), политика выхода `decision(alreadyRunning:systemQuit:wallpaperOnScreen:)`, часы `XMBShutdownClock`.
   - `Renderer/XMBThemeTransition.swift` — смена темы без скачков (§3.6): `XMBThemeTransition` (одна сцена волны для всех тем, затухание вида за 1 с, плавный свой цвет), `XMBThemeFrame`, `XMBResolvedParams.forTheme` / `blendLook`.
   - `UI/XMBSettingsView.swift` — popover меню-бара (быстрые настройки, привязанные к тем же `settings.tuning.*`, счётчик изменённых параметров, кнопка конфигуратора).
   - `UI/XMBWallpaperPicker.swift` — сетка 12 × 2 (столбцы — месяцы, строки — день/ночь) с миниатюрами настоящих текстур для выбора одного из 24 обоев (popover — в режиме «Оригинальные обои PS3», конфигуратор — всегда в разделе «Фон и тема»).
@@ -153,6 +154,14 @@
    - При уровнях 1 все множители ровно 1.0: после анимации кадр бит-в-бит как без неё.
 4. Self-test (п. 16) проверяет ключевые моменты шкалы (0 / 1 / 2 / 3 / 4 / 4.5 / 5 с), монотонность с шагом 1 мс, что фон появляется только после 4 с и только при полностью видимых волнах, и часы (старт с первого кадра).
 
+### 3.8. Анимация завершения клиента (`XMBShutdownAnimation.swift`)
+Просьба пользователя: «затухание в черный цвет в 2 сек, а затем исчезновение черного фона с затуханием в 1 сек».
+1. **Шкала** (`XMBShutdownAnimation.levels(elapsed:)`): 0–2 с — вся картинка (волны, блестки, фон, свечения) гаснет в чёрный (`scene` 1 → 0, smoothstep; 0.5 на 1 с); 2–3 с — чёрные окна обоев исчезают (`window` 1 → 0, `NSWindow.alphaValue`; сквозь них проступает рабочий стол macOS); на 3 с — `finished`, приложение завершается.
+2. **Кто запускает**: `XMBAppDelegate.applicationShouldTerminate` — любой выход через `NSApp.terminate` (кнопка «Выход» в popover, ⌘Q, Apple event «quit» из скрипта или Мониторинга системы). Политика — чистая функция `decision`: повторный запрос во время анимации → `.terminateCancel` (первый запрос завершит выход сам); выход системы (logout / restart / shutdown: `NSWorkspace.willPowerOffNotification` или `kAEQuitReason` в Apple event) и отсутствие обоев на экране → `.terminateNow`, никогда не задерживайте систему; иначе → `.terminateLater`. Сразу убираются значок в меню-баре, popover, конфигуратор (`hideWindow`) и окно предпросмотра — анимацию играют только обои.
+3. **Отрисовка во время ожидания**: пока AppKit ждёт `reply(toApplicationShouldTerminate:)`, run loop работает в modal-panel режиме, где собственный цикл `MTKView` не гарантирован. Поэтому `XMBDesktopWindowManager.playShutdownAnimation` ставит виды на паузу (`isPaused`, `enableSetNeedsDisplay = false`) и таймером в `.common` режимах (60 Гц) сам вызывает `view.draw()` и задаёт `alphaValue`; `isOpaque = false`, чтобы альфа окна пропускала рабочий стол. Страховочный таймер (3 + 2 с) завершает выход, даже если таймер кадров встанет. `completion` → `NSApp.reply(toApplicationShouldTerminate: true)` ровно один раз. Пересборка окон, пауза по сну/блокировке и окно предпросмотра во время анимации не трогают окна.
+4. **Картинка**: часы `XMBShutdownClock` в `XMBSharedGPUCore` (`beginShutdown` / `shutdownLevels`), уровень `scene` → `LifecycleUniforms.levels.z` → финальный проход умножает итоговый цвет (после glare и дизеринга — конец ровно чёрный). Вне завершения z = 1 → кадр бит-в-бит прежний.
+5. Self-test (п. 17) проверяет ключевые моменты (0 / 1 / 2 / 2.5 / 3 с), монотонность с шагом 1 мс, что окно гаснет только после полного чёрного, выход ровно на 3 с, все 8 случаев политики выхода и часы (повторный `begin` не перезапускает).
+
 ---
 
 ## 4. Технические ловушки и правила сборки
@@ -171,11 +180,11 @@
      | `MetalWaveTintUniforms` | `WaveTintUniforms` | 80 (композит волн: buffer 0; `particle_fragment`: buffer 1) |
      | `MetalParticleUniforms` | `ParticleUniforms` | 288 (`look`, `tintColor`, `look2`) |
      | `MetalPostUniforms` | `PostUniforms` | 80 (`waveGlow`, `extra`) |
-     | `MetalStartupUniforms` | `StartupUniforms` | 16 (`levels`: x = волны + блестки, y = фон; композит волн и glare extract: buffer 1, `particle_fragment`: buffer 2, тонмаппинг: buffer 1) |
+     | `MetalLifecycleUniforms` | `LifecycleUniforms` | 16 (`levels`: x = волны + блестки, y = фон (запуск), z = вся картинка (завершение); композит волн и glare extract: buffer 1, `particle_fragment`: buffer 2, тонмаппинг: buffer 1) |
      | `MetalBlurKernel` | `BlurKernelUniforms` | 272 (`float4` + `float4[16]`, `centerWeight.w` = число активных пар) |
      | `PackedWaveVertex` / `PackedParticleInstance` | `WaveVertex` / `ParticleInstance` | 48 / 48 |
    - При изменении любой структуры обновляйте одновременно Swift-поле, MSL-поле, `static_assert` и ожидаемый размер в `uniformLayoutReport`.
-   - После успешного завершения workflow (`gh run watch <id> --exit-status`) обязательно подтяните коммит CI со свежим архивом `release/OSXMB-macOS-universal.zip` и `.sha256`: `git fetch origin && git merge --ff-only origin/<текущая_ветка>` (у рабочей ветки может не быть upstream — тогда `git pull --ff-only` молча отвечает «Already up to date»). Строки самотеста (`Firmware wave: …`, `Default config: …`, `Wallpapers: …`, `Theme changes: …`, `Startup: …`) видны в аннотациях `gh run watch`.
+   - После успешного завершения workflow (`gh run watch <id> --exit-status`) обязательно подтяните коммит CI со свежим архивом `release/OSXMB-macOS-universal.zip` и `.sha256`: `git fetch origin && git merge --ff-only origin/<текущая_ветка>` (у рабочей ветки может не быть upstream — тогда `git pull --ff-only` молча отвечает «Already up to date»). Строки самотеста (`Firmware wave: …`, `Default config: …`, `Wallpapers: …`, `Theme changes: …`, `Startup: …`, `Shutdown: …`) видны в аннотациях `gh run watch`.
 3. **Локальная сборка на Mac**:
    ```bash
    ./scripts/build_app.sh --universal

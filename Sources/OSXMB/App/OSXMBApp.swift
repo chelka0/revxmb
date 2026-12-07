@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import SwiftUI
 
 public final class XMBAppDelegate: NSObject, NSApplicationDelegate {
@@ -8,6 +9,10 @@ public final class XMBAppDelegate: NSObject, NSApplicationDelegate {
     private var configurator: XMBConfiguratorWindowController?
     private var pendingOpenURLs: [URL] = []
     private var didFinishLaunching = false
+    /// The shutdown animation runs (a quit was requested); the app quits when it ends.
+    private var isPlayingShutdown = false
+    /// The user logs out, restarts or shuts down the Mac (`NSWorkspace.willPowerOffNotification`).
+    private var systemIsPoweringOff = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
@@ -16,6 +21,14 @@ public final class XMBAppDelegate: NSObject, NSApplicationDelegate {
         // Run as clean Menu Bar utility without cluttering the macOS Dock (unless launched with --window)
         NSApp.setActivationPolicy(previewOnly ? .regular : .accessory)
         installMainMenu()
+
+        // A logout / restart / shutdown must never wait for the shutdown animation
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleWillPowerOff(_:)),
+            name: NSWorkspace.willPowerOffNotification,
+            object: nil
+        )
 
         desktopManager = XMBDesktopWindowManager()
         if previewOnly {
@@ -37,6 +50,58 @@ public final class XMBAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         XMBSettings.shared.saveTuningNow()
+    }
+
+    // MARK: - Shutdown Animation (`XMBShutdownAnimation`)
+
+    /// Every quit through `NSApp.terminate` — the popover's «Выход», ⌘Q, a "quit" Apple event (script, Activity
+    /// Monitor) — first plays the shutdown animation (user request: «затухание в черный цвет в 2 сек, а затем
+    /// исчезновение черного фона с затуханием в 1 сек»), then quits. A logout / restart / shutdown of the Mac quits at
+    /// once, and so does an app without a wallpaper on screen.
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let decision = XMBShutdownAnimation.decision(
+            alreadyRunning: isPlayingShutdown,
+            systemQuit: systemIsPoweringOff || Self.quitRequestedBySystem(),
+            wallpaperOnScreen: desktopManager?.canPlayShutdownAnimation ?? false
+        )
+        switch decision {
+        case .ignore:
+            return .terminateCancel  // the running animation replies to the first request
+        case .quitNow:
+            return .terminateNow
+        case .animate:
+            break
+        }
+        isPlayingShutdown = true
+
+        // Only the wallpaper plays the animation: the menu-bar item, the popover and the configurator go away now
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        configurator?.hideWindow()
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+        desktopManager?.playShutdownAnimation {
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    @objc private func handleWillPowerOff(_ notification: Notification) {
+        systemIsPoweringOff = true
+    }
+
+    /// The "quit" Apple event of a logout / restart / shutdown carries a reason (`kAEQuitReason`); a quit from a script
+    /// or Activity Monitor carries none, and ⌘Q / «Выход» are no Apple event at all.
+    private static func quitRequestedBySystem() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEQuitApplication) else {
+            return false
+        }
+        return event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
     }
 
     /// Double-click / "Open With" on an `*.osxmb` config in Finder applies it through the configurator.

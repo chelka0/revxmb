@@ -590,6 +590,83 @@ public enum XMBConfigSelfTest {
                 + "background fades in 4–5 s (0.50 at 4.5 s), then fully shown; one clock from the first frame."
         }
 
+        // 17. Shutdown animation (`XMBShutdownAnimation`, user request): the picture fades to black in 2 s, then the
+        //     black windows fade out in 1 s and the app quits; a logout / restart / shutdown quits at once.
+        var shutdownNote: String?
+        do {
+            typealias Shutdown = XMBShutdownAnimation
+            func near(_ a: Float, _ b: Float) -> Bool {
+                abs(a - b) < 1e-6
+            }
+            let keyTimes: [(time: Double, scene: Float, window: Float, finished: Bool)] = [
+                (-1.0, 1.0, 1.0, false), (0.0, 1.0, 1.0, false),                          // not started yet
+                (1.0, 0.5, 1.0, false), (2.0, 0.0, 1.0, false),                           // fade to black
+                (2.5, 0.0, 0.5, false), (2.999, 0.0, 0.0, false),                         // the black window fades out
+                (3.0, 0.0, 0.0, true), (10.0, 0.0, 0.0, true)                             // quit
+            ]
+            for key in keyTimes {
+                let levels = Shutdown.levels(elapsed: key.time)
+                let windowOK = key.time == 2.999 ? levels.window < 1e-4 : near(levels.window, key.window)
+                check(near(levels.scene, key.scene) && windowOK && levels.finished == key.finished,
+                      "shutdown at \(key.time) s: \(levels) (expected scene \(key.scene), window \(key.window), "
+                        + "finished \(key.finished))")
+            }
+            check(Shutdown.levels(elapsed: .nan) == .normal, "shutdown at NaN s is not the normal state")
+            check(Shutdown.fadeToBlackDuration == 2.0 && Shutdown.windowFadeDuration == 1.0 && Shutdown.duration == 3.0,
+                  "shutdown timeline is not 2 + 1 s")
+            // 1 ms steps over 0…3.5 s: never brightening, the window fades only once the picture is black, quit at 3 s
+            var previous = XMBShutdownLevels.normal
+            var monotonic = true
+            var windowAfterBlack = true
+            var quitAtEnd = true
+            for step in 0...3500 {
+                let time = Double(step) / 1000.0
+                let levels = Shutdown.levels(elapsed: time)
+                if levels.scene > previous.scene || levels.window > previous.window {
+                    monotonic = false
+                }
+                if levels.window < 1.0 && levels.scene != 0.0 {
+                    windowAfterBlack = false
+                }
+                if levels.finished != (time >= 3.0) {
+                    quitAtEnd = false
+                }
+                previous = levels
+            }
+            check(monotonic, "shutdown levels go up somewhere")
+            check(windowAfterBlack, "shutdown: the window fades before the picture is black")
+            check(quitAtEnd, "shutdown: the app would not quit exactly at 3 s")
+            // Quit policy: a second request is ignored; the system (logout / restart / shutdown) and an app without a
+            // wallpaper on screen quit at once; otherwise the animation plays
+            var policyOK = true
+            for running in [false, true] {
+                for system in [false, true] {
+                    for onScreen in [false, true] {
+                        let decision = Shutdown.decision(alreadyRunning: running, systemQuit: system, wallpaperOnScreen: onScreen)
+                        let expected: XMBShutdownAnimation.QuitDecision =
+                            running ? .ignore : ((system || !onScreen) ? .quitNow : .animate)
+                        if decision != expected {
+                            policyOK = false
+                        }
+                    }
+                }
+            }
+            check(policyOK && Shutdown.decision(alreadyRunning: false, systemQuit: true, wallpaperOnScreen: true) == .quitNow,
+                  "shutdown quit policy is wrong")
+            // The clock: normal until a quit request; a second request keeps the first start
+            let clock = XMBShutdownClock()
+            let before = clock.levels(now: 50.0)
+            clock.begin(now: 100.0)
+            let middle = clock.levels(now: 101.0)
+            clock.begin(now: 101.5)
+            let end = clock.levels(now: 103.0)
+            check(before == .normal && clock.isRunning && near(middle.scene, 0.5) && middle.window == 1.0
+                    && end == .done && clock.startTime == 100.0,
+                  "shutdown clock: \(before), \(middle), \(end), start \(String(describing: clock.startTime))")
+            shutdownNote = "Shutdown: picture fades to black 0–2 s (0.50 at 1 s), black windows fade out 2–3 s "
+                + "(0.50 at 2.5 s), quit at 3 s; logout / restart / shutdown and a second request never wait."
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
             if let note = defaultConfigNote {
@@ -602,6 +679,9 @@ public enum XMBConfigSelfTest {
                 print(note)
             }
             if let note = startupNote {
+                print(note)
+            }
+            if let note = shutdownNote {
                 print(note)
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",

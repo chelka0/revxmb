@@ -20,7 +20,7 @@ import QuartzCore
 //
 // The levels act where the layers meet in `hdrSceneTex` (`XMBMetalRenderer`, pass 1C): the copied background is scaled
 // by the background level (blend colour of the wave composite pass), the waves and the sparkles by the wave level
-// (`StartupUniforms`), and the glare pass separates the wave light from the equally faded background. `bgSceneTex`
+// (`LifecycleUniforms`), and the glare pass separates the wave light from the equally faded background. `bgSceneTex`
 // itself is never faded: the wave tint and the "waves" sparkle colour keep sampling the full background, so the waves
 // appear in their final colour on black.
 // ============================================================================
