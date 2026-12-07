@@ -178,6 +178,20 @@ public struct XMBSettingsView: View {
                         .frame(width: 38, alignment: .trailing)
                 }
 
+                // Настройка приложения, а не конфига: дрейф не попадает в `*.osxmb` (§3.10)
+                Toggle("Случайное ускорение волн", isOn: $settings.waveDriftEnabled)
+                    .help("Раз в 2–5 минут волны на 5 секунд чуть ускоряются или замедляются, а затем темп возвращается к обычному")
+                if settings.waveDriftEnabled {
+                    HStack {
+                        Text("Сила ускорения")
+                            .font(.caption)
+                        Slider(value: $settings.waveDriftStrengthPercent, in: XMBWaveDrift.settingPercentRange)
+                        Text("\(Int(settings.waveDriftStrengthPercent.rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                }
+
                 HStack {
                     Text("Яркость (Exposure)")
                         .font(.caption)

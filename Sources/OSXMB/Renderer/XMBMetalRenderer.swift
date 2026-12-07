@@ -431,10 +431,11 @@ public final class XMBSharedGPUCore {
         let tune = settings.effectiveTuning
         let speedMul = Float(tune.waveSpeed)
         let waveDt = settings.isPaused ? 0.0 : (rawDt * speedMul)
-        // Wave tempo drift (§3.10): 5 s of ±5–15 % every 2–5 min. The number of fixed 60 Hz steps follows, so the
-        // firmware step itself (cloth physics, lattice, clock) is untouched; sparkles keep their own clock below.
+        // Wave tempo drift (§3.10): 5 s of ±5–15 % every 2–5 min, at the strength the user picked in the popover
+        // (off → the scale is 0 and the frame is bit-identical to no drift). The number of fixed 60 Hz steps follows,
+        // so the firmware step itself (cloth physics, lattice, clock) is untouched; sparkles keep their own clock below.
         waveDriftTime += TimeInterval(waveDt)
-        let simDt = waveDt * waveDriftClock.factor(at: waveDriftTime)
+        let simDt = waveDt * waveDriftClock.factor(at: waveDriftTime, strengthScale: settings.waveDriftStrengthScale)
         if !settings.isPaused {
             accumulatedTime += simDt
         }

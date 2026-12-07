@@ -858,6 +858,80 @@ public enum XMBConfigSelfTest {
             )
         }
 
+        // 20. The drift setting (§3.10): a popover toggle + strength 0…30 %. Off must be bit-identical to no drift,
+        //     the default 15 % must be bit-identical to the shipped behaviour, and the schedule must not depend on it.
+        var waveDriftSettingNote: String?
+        do {
+            typealias Drift = XMBWaveDrift
+            func near(_ a: Float, _ b: Float, _ tolerance: Float = 1e-6) -> Bool {
+                abs(a - b) <= tolerance
+            }
+            let seed: UInt64 = 0x584D_4257_4452_4946
+            check(Drift.settingPercentRange == 0.0...30.0 && Drift.defaultSettingPercent == 15.0,
+                  "drift setting is \(Drift.settingPercentRange), default \(Drift.defaultSettingPercent) %")
+            check(Drift.minStrength == 0.05 && Drift.maxStrength == 0.15,
+                  "shipped drift strength changed: \(Drift.minStrength)…\(Drift.maxStrength)")
+            // Setting → scale, clamped at both ends, NaN falls back to the default
+            for (percent, expected) in [(0.0, 0.0), (7.5, 0.5), (15.0, 1.0), (22.5, 1.5), (30.0, 2.0),
+                                        (-5.0, 0.0), (100.0, 2.0)] {
+                let scale = Drift.strengthScale(percent: percent)
+                check(near(scale, Float(expected)), "drift scale at \(percent) % is \(scale), expected \(expected)")
+            }
+            check(Drift.strengthScale(percent: .nan) == 1.0 && Drift.strengthScale(percent: .infinity) == 2.0,
+                  "a NaN / infinite drift setting is not clamped")
+
+            // One event sampled at its plateau: off = exactly 1.0, the deviation scales with the setting, monotonic
+            var schedule = Drift.Schedule(seed: seed)
+            let event = schedule.nextEvent()
+            let plateau = event.start + Drift.eventDuration / 2.0
+            let base = event.factor(at: plateau)
+            let off = event.factor(at: plateau, strengthScale: 0.0)
+            let half = event.factor(at: plateau, strengthScale: 0.5)
+            let twice = event.factor(at: plateau, strengthScale: 2.0)
+            check(off == 1.0, "drift off gives \(off) instead of exactly 1.0")
+            check(near(half - 1.0, (base - 1.0) * 0.5) && near(twice - 1.0, (base - 1.0) * 2.0),
+                  "drift strength does not scale: 15 % \(base), 7.5 % \(half), 30 % \(twice)")
+            let monotonic = event.direction > 0
+                ? (off < half && half < base && base < twice)
+                : (off > half && half > base && base > twice)
+            check(monotonic, "drift strength is not monotonic (\(off), \(half), \(base), \(twice))")
+
+            // Frame by frame around the event: the default is unchanged, off is 1.0 everywhere, 30 % stays in 0.7…1.3
+            let clock = XMBWaveDriftClock(seed: seed)
+            let clockOff = XMBWaveDriftClock(seed: seed)
+            var defaultUnchanged = true
+            var offIsOne = true
+            var smallest: Float = 2.0
+            var largest: Float = 0.0
+            var time = event.start - 1.0
+            while time <= event.end + 1.0 {
+                if clock.factor(at: time) != clock.factor(at: time, strengthScale: 1.0) {
+                    defaultUnchanged = false
+                }
+                if clockOff.factor(at: time, strengthScale: 0.0) != 1.0 {
+                    offIsOne = false
+                }
+                let strong = clock.factor(at: time, strengthScale: 2.0)
+                smallest = min(smallest, strong)
+                largest = max(largest, strong)
+                time += 1.0 / 60.0
+            }
+            check(defaultUnchanged && offIsOne,
+                  "drift default changed (\(defaultUnchanged)) or off is not 1.0 (\(offIsOne))")
+            check(clock.eventCount == clockOff.eventCount && clock.currentEvent == clockOff.currentEvent
+                    && clock.eventCount == 1,
+                  "the strength setting changes the drift schedule (\(clock.eventCount) vs \(clockOff.eventCount))")
+            let deviation = max(abs(largest - 1.0), abs(smallest - 1.0))
+            check(smallest >= 1.0 - 2.0 * Drift.maxStrength && largest <= 1.0 + 2.0 * Drift.maxStrength
+                    && near(deviation, 2.0 * event.strength, 1e-5),
+                  "drift at 30 % spans \(smallest)…\(largest) (deviation \(deviation), "
+                    + "expected \(2.0 * event.strength))")
+            waveDriftSettingNote = "Wave drift setting: popover toggle + strength 0–30 % (default 15 % = the shipped "
+                + "5–15 %); off is bit-identical to no drift, the default is bit-identical to the factor without the "
+                + "setting, 30 % doubles the deviation to \(String(format: "%.3f", 1.0 - 2.0 * Drift.maxStrength))…"
+                + "\(String(format: "%.3f", 1.0 + 2.0 * Drift.maxStrength)), and the schedule ignores the setting."
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
             if let note = defaultConfigNote {
@@ -879,6 +953,9 @@ public enum XMBConfigSelfTest {
                 print(note)
             }
             if let note = waveDriftNote {
+                print(note)
+            }
+            if let note = waveDriftSettingNote {
                 print(note)
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",

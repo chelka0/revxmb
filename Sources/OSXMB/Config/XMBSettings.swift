@@ -101,6 +101,17 @@ public final class XMBSettings: ObservableObject {
     /// Temporary A/B comparison against the reference PS3 look (configurator, not persisted).
     @Published public var isComparingToReference: Bool = false
 
+    /// Random wave tempo drift (§3.10): every 2–5 min the waves speed up / slow down slightly for 5 s. An app setting,
+    /// not a configurator parameter — a new `XMBTuning` key would break the byte-identical `configs/OG XMB.osxmb`.
+    @Published public var waveDriftEnabled: Bool {
+        didSet { defaults.set(waveDriftEnabled, forKey: "waveDriftEnabled") }
+    }
+
+    /// Strength of the drift in percent of the maximum (0…30; 15 = the shipped 5–15 %).
+    @Published public var waveDriftStrengthPercent: Double {
+        didSet { defaults.set(waveDriftStrengthPercent, forKey: "waveDriftStrengthPercent") }
+    }
+
     @Published public var targetFPS: Int {
         didSet { defaults.set(targetFPS, forKey: "targetFPS") }
     }
@@ -157,6 +168,8 @@ public final class XMBSettings: ObservableObject {
             "customColorGreen": 0.36,
             "customColorBlue": 0.78,
             "includeThemeInConfig": true,
+            "waveDriftEnabled": true,
+            "waveDriftStrengthPercent": XMBWaveDrift.defaultSettingPercent,
             "targetFPS": 60,
             "pauseOnBatteryPowerSave": true,
             "launchAtLogin": false
@@ -173,9 +186,19 @@ public final class XMBSettings: ObservableObject {
         self.tuning = XMBSettings.loadPersistedTuning(from: d)
         self.tuningName = d.string(forKey: Self.tuningNameKey) ?? "OG XMB"
         self.includeThemeInConfig = d.bool(forKey: "includeThemeInConfig")
+        self.waveDriftEnabled = d.bool(forKey: "waveDriftEnabled")
+        self.waveDriftStrengthPercent = min(
+            max(d.double(forKey: "waveDriftStrengthPercent"), XMBWaveDrift.settingPercentRange.lowerBound),
+            XMBWaveDrift.settingPercentRange.upperBound
+        )
         self.targetFPS = [30, 60, 120].contains(d.integer(forKey: "targetFPS")) ? d.integer(forKey: "targetFPS") : 60
         self.pauseOnBatteryPowerSave = d.bool(forKey: "pauseOnBatteryPowerSave")
         self.launchAtLogin = d.bool(forKey: "launchAtLogin")
+    }
+
+    /// Scale on the drift deviation: 0 when the setting is off, 1.0 at the default 15 %, up to 2.0 at 30 % (§3.10).
+    public var waveDriftStrengthScale: Float {
+        waveDriftEnabled ? XMBWaveDrift.strengthScale(percent: waveDriftStrengthPercent) : 0.0
     }
 
     public var customColorSIMD: SIMD3<Float> {
