@@ -33,6 +33,7 @@ struct BackgroundUniforms {
     int colourShader;       // 0 = PS3 Monthly Day/Night HSV+Vignette (back_colours0), 1 = Music/Welcome (back_colours1)
     float exposure;
     float whiteSqrRcp;
+    float4 tune;            // Configurator: x = background brightness, y = background saturation (1.0 = PS3), zw = reserved
 };
 
 struct WaveVertex {
@@ -51,7 +52,20 @@ struct WaveUniforms {
     float fresnel;          // `LINE1.mnu` FRESNEL (`0.638971` day / `0.52` night)
     float falloff;          // `LINE1.mnu` FALLOFF (`1.00318`)
     int lineShader;         // `LINE1.mnu` SHADER (`1` = `lines1.vpo` + `lines1.fpo`)
-    float radianceGain;     // Linear HDR radiance gain matching PS3 `LinesControllerQuin.fpo`
+    float radianceGain;     // Linear HDR radiance gain matching PS3 `LinesControllerQuin.fpo` (× `waveMaterial.intensity`)
+    float4 material;        // Configurator: x = boundary brightness, y = boundary width, z = depth falloff, w = gloss
+    float4 material2;       // Configurator: x = gloss sharpness, y = satin sheen, z = body fill, w = selvedge
+    float4 material3;       // Configurator: x = silk thread contrast, y = silhouette softness, zw = reserved
+};
+
+// Configurator controls of the wave composite (`wave_only_composite_fragment`), shared with `particle_fragment`
+// so "follow the waves" sparkles get exactly the wave tint. All 1.0 / 0.0 defaults reproduce the PS3 look.
+struct WaveTintUniforms {
+    float4 edge;            // x = tangent AA radius, y = AA strength, z = blur veil amount, w = halo gain
+    float4 tint;            // x = halo radius, y = tint saturation, z = hue shift (turns), w = overlap compression
+    float4 customColor;     // rgb = custom wave color, w = custom color strength (0 = adaptive PS3 tint)
+    float4 blackBody;       // rgb = wave body tint on a pitch-black background (PS3 steel-blue `0.75, 0.81, 1.00`)
+    float4 blackSpec;       // rgb = wave clearcoat tint on a pitch-black background (`0.87, 0.92, 1.00`)
 };
 
 struct ParticleInstance {
@@ -70,6 +84,9 @@ struct ParticleUniforms {
     float4 focusFar;        // x = farFocus, y = farFocusDist, z = farFocusPow, w = farDarkness
     float4 shadeParams;     // x = specularPower, y = specularCoeff, z = lambertCoeff, w = exposure
     float4 extraParams;     // x = iridescentExp, y = fresnel, z = glare, w = aspect
+    float4 look;            // Configurator: x = glint strength, y = glint sharpness, z = point softness, w = bokeh
+    float4 tintColor;       // Configurator: rgb = custom sparkle color, w = color strength
+    float4 look2;           // Configurator: x = iridescence, y = HDR glow, z = color mode (0 silver, 1 waves, 2 custom)
 };
 
 struct PostUniforms {
@@ -83,15 +100,27 @@ struct PostUniforms {
     float time;
     int glareEnabled;
     float2 waveGlow;        // x = soft knee, y = gain of the wave-focused silk bloom (glare extract pass only)
+    float4 extra;           // x = final `LinesEdge.fpo` smoothing multiplier (tonemap pass), yzw = reserved
 };
 
 // Ripple-free chromatic Gaussian kernel for the HDR glare blur (precomputed per frame on the CPU):
 // texel pairs `(2k+1, 2k+2)` share ONE bilinear tap at `±(2k + 1.5)` texels for all RGB channels at once,
 // and each channel is weighted by its own discrete Gaussian (`sigma = 3.5 × HDR.mnu GAUSSIAN RAD R/G/B`).
 struct BlurKernelUniforms {
-    float4 centerWeight;    // rgb = per-channel weight of the center texel
-    float4 tapWeights[8];   // rgb = per-channel weight of the shared tap pair at ±(2k + 1.5) texels
+    float4 centerWeight;    // rgb = per-channel weight of the center texel, w = active tap pairs (8 = PS3 look, max 16)
+    float4 tapWeights[16];  // rgb = per-channel weight of the shared tap pair at ±(2k + 1.5) texels
 };
+
+// Byte layouts shared with the Swift `Metal*Uniforms` structs in `XMBMetalRenderer.swift`
+// (Swift strides are checked by `OSXMB --selftest`; keep both sides and AGENTS.md §4 in sync).
+static_assert(sizeof(BackgroundUniforms) == 128, "BackgroundUniforms must stay 128 bytes (Swift MetalBackgroundUniforms)");
+static_assert(sizeof(WaveUniforms) == 112, "WaveUniforms must stay 112 bytes (Swift MetalWaveUniforms)");
+static_assert(sizeof(WaveTintUniforms) == 80, "WaveTintUniforms must stay 80 bytes (Swift MetalWaveTintUniforms)");
+static_assert(sizeof(ParticleUniforms) == 288, "ParticleUniforms must stay 288 bytes (Swift MetalParticleUniforms)");
+static_assert(sizeof(PostUniforms) == 80, "PostUniforms must stay 80 bytes (Swift MetalPostUniforms)");
+static_assert(sizeof(BlurKernelUniforms) == 272, "BlurKernelUniforms must stay 272 bytes (Swift MetalBlurKernel)");
+static_assert(sizeof(WaveVertex) == 48, "WaveVertex must stay 48 bytes (Swift PackedWaveVertex)");
+static_assert(sizeof(ParticleInstance) == 48, "ParticleInstance must stay 48 bytes (Swift PackedParticleInstance)");
 
 // ----------------------------------------------------------------------------
 // Helpers: RGB <-> HSV (matching back_colours0.fpo exact PS3 curve)
@@ -145,6 +174,23 @@ static inline float2 quintic_tex_uv(float2 uv, float2 dims) {
     return (i + smoothF - 0.5) / dims;
 }
 
+// Configurator hue rotation (turns) through the PS3 HSV curve.
+static inline float3 hue_rotate_ps3(float3 c, float turns) {
+    float3 hsv = rgb2hsv_ps3(c);
+    hsv.x = fract(hsv.x + turns + 1.0);
+    return hsv2rgb_ps3(hsv);
+}
+
+// Configurator `background.brightness` / `background.saturation` (exact identity at `1.0, 1.0`).
+static inline float3 apply_background_tune(float3 c, float4 tune) {
+    float3 outCol = c;
+    if (tune.y != 1.0) {
+        float luma = dot(outCol, float3(0.2126, 0.7152, 0.0722));
+        outCol = max(mix(float3(luma), outCol, tune.y), 0.0);
+    }
+    return outCol * tune.x;
+}
+
 // ----------------------------------------------------------------------------
 // 1. Fullscreen Quad & PS3 Background Shaders (back_colours0 & back_colours1)
 // ----------------------------------------------------------------------------
@@ -172,14 +218,14 @@ vertex FullscreenVarying fs_quad_vertex(
     return out;
 }
 
-fragment float4 background_fragment(
-    FullscreenVarying in [[stage_in]],
-    constant BackgroundUniforms &bg [[buffer(0)]],
-    texture2d<float> monthDay1 [[texture(0)]],
-    texture2d<float> monthDay2 [[texture(1)]],
-    texture2d<float> monthNight1 [[texture(2)]],
-    texture2d<float> monthNight2 [[texture(3)]],
-    sampler linearClamp [[sampler(0)]]
+static float4 ps3_background_color(
+    FullscreenVarying in,
+    constant BackgroundUniforms &bg,
+    texture2d<float> monthDay1,
+    texture2d<float> monthDay2,
+    texture2d<float> monthNight1,
+    texture2d<float> monthNight2,
+    sampler linearClamp
 ) {
     float2 uv = in.uv;
 
@@ -296,6 +342,19 @@ fragment float4 background_fragment(
     return float4(max(finalBg, 0.0), 1.0);
 }
 
+fragment float4 background_fragment(
+    FullscreenVarying in [[stage_in]],
+    constant BackgroundUniforms &bg [[buffer(0)]],
+    texture2d<float> monthDay1 [[texture(0)]],
+    texture2d<float> monthDay2 [[texture(1)]],
+    texture2d<float> monthNight1 [[texture(2)]],
+    texture2d<float> monthNight2 [[texture(3)]],
+    sampler linearClamp [[sampler(0)]]
+) {
+    float4 ps3 = ps3_background_color(in, bg, monthDay1, monthDay2, monthNight1, monthNight2, linearClamp);
+    return float4(apply_background_tune(ps3.rgb, bg.tune), 1.0);
+}
+
 // ----------------------------------------------------------------------------
 // 2. Exact Decompiled PS3 XMB Wave Shaders (`lib/moyou/lines1.vpo` & `lines1.fpo`
 //    + `LinesController.vpo` / `LinesController.fpo` linear HDR compositing)
@@ -401,9 +460,11 @@ fragment float4 wave_fragment(
     float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.50 + 0.00032);
 
     // Dual-stage sub-pixel silhouette coverage AA right at `absEdotN -> 0` for butter-smooth edges!
+    // (`waveEdges.softness` = `material3.y` widens / narrows both feather ramps)
     float edgePixelWidth = max(dEdotN * 1.35, 0.020);
-    float silhouetteFeather = smoothstep(0.0, 0.036 + edgePixelWidth * 0.80, absEdotN);
-    silhouetteFeather *= smoothstep(0.0, 0.018 + edgePixelWidth * 0.50, absEdotN);
+    float featherSoftness = u.material3.y;
+    float silhouetteFeather = smoothstep(0.0, (0.036 + edgePixelWidth * 0.80) * featherSoftness, absEdotN);
+    silhouetteFeather *= smoothstep(0.0, (0.018 + edgePixelWidth * 0.50) * featherSoftness, absEdotN);
 
     // Anti-aliased longitudinal 408-thread silk micro-fibers (`freslutstripes.png`, `_Spacing = 407.658`,
     // verified in `lines1.fpo` `02@030..12@110`): refined satin amplitude (`0.36`) so the surface feels
@@ -417,11 +478,12 @@ fragment float4 wave_fragment(
     float mipFade = exp(-1.85 * pxFreq * pxFreq);
     float attenFade = saturate((atten - 0.04) / 0.42);
     float stripeLut = stripesTex.sample(linearRepeat, float2(uStripe, 0.5)).r;
-    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.36);
+    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.36 * u.material3.x); // `waveMaterial.threads`
 
     // 5-tap filtered sample of authentic PS3 `SHADER = 1` LUT (`freslut1.png`, 512x1, verified in `lines1.fpo` `06@090`):
     // Slightly wider `lutSpread` cushions the `fl.r` boundary peak into a creamy, smooth silk rim!
-    float lutCoord = saturate(smoothAbsEdotN * 0.84);
+    // (`waveMaterial.boundaryWidth` = `material.y` stretches the LUT so the luminous boundary band widens)
+    float lutCoord = saturate(smoothAbsEdotN * (0.84 / u.material.y));
     float lutSpread = clamp(aaWidth * 0.42 + 0.0075, 0.0085, 0.046);
     float4 flC  = fresLut1Tex.sample(linearClamp, float2(lutCoord, 0.5));
     float4 flL1 = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord - lutSpread * 0.55), 0.5));
@@ -452,29 +514,35 @@ fragment float4 wave_fragment(
     float ndh3 = abs(dot(N, H3));
 
     // Smoother satin sheen (`pow 20..30`) + creamy glossy crest highlight (`pow 95..165`) that feeds subtle HDR bloom!
-    float specSatin = pow(ndh1, 30.0) * 0.165 + pow(ndh2, 24.0) * 0.110 + pow(ndh3, 18.0) * 0.075;
-    float specGloss = (pow(ndh1, 115.0) * 0.26 + pow(ndh2, 92.0) * 0.15 + pow(ndh3, 165.0) * 0.16) * causticAA;
+    // (configurator: `material2.y` = satin sheen, `material2.x` = gloss sharpness, `material.w` = gloss)
+    float specSatin = (pow(ndh1, 30.0) * 0.165 + pow(ndh2, 24.0) * 0.110 + pow(ndh3, 18.0) * 0.075) * u.material2.y;
+    float glossExp = u.material2.x;
+    float specGlossRaw = pow(ndh1, 115.0 * glossExp) * 0.26 + pow(ndh2, 92.0 * glossExp) * 0.15 + pow(ndh3, 165.0 * glossExp) * 0.16;
+    float specGloss = specGlossRaw * causticAA * u.material.w;
     float silkSpec = (specSatin + specGloss + silkEnv) * (0.30 + 0.70 * oneMinusCos) * mix(0.92, 1.08, stripe);
 
     // Smooth gliding silk boundary line (`smoothAbsEdotN ≈ 0.056`, cushioned width `0.054`) + wide velvety inner sheen (`≈ 0.145`):
-    float boundaryDelta = (smoothAbsEdotN - 0.056) / 0.054;
+    float boundaryDelta = (smoothAbsEdotN - 0.056) / (0.054 * u.material.y);
     float silkBoundaryLine = exp2(-boundaryDelta * boundaryDelta * 1.4427) * causticAA;
     float sheenDelta = (smoothAbsEdotN - 0.145) / 0.120;
-    float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * 0.140 * mix(0.93, 1.07, stripe);
+    float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * (0.140 * u.material2.y) * mix(0.93, 1.07, stripe);
 
-    float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55);
+    // (`waveMaterial.depthFalloff` = `material.z` scales the distance exponent; 0 = no depth dimming)
+    float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55 * u.material.z);
 
     // Smooth outer ribbon selvedge accent (`u = in.tex0.x` in `[0..1]`), broadened slightly (`0.105`) for silky smoothness:
     float symRibV = 1.0 - abs(2.0 * in.tex0.x - 1.0); // 0 at v=0,1 -> 1 at center
     float selvedgeDelta = (symRibV - 0.21) / 0.105;
-    float ribbonBorderAccent = exp2(-selvedgeDelta * selvedgeDelta * 1.4427) * 0.052 * (0.35 + 0.65 * oneMinusCos);
+    float ribbonBorderAccent = exp2(-selvedgeDelta * selvedgeDelta * 1.4427) * (0.052 * u.material2.w) * (0.35 + 0.65 * oneMinusCos);
 
-    float vEdge = saturate(in.tex1.w) * silhouetteFeather;
+    // `oldcrd.y` = edge fade × per-layer radiance weight (`0.78 / 0.56 / 0.44` × `waveShape.layerN` gains, can exceed 1)
+    float vEdge = max(in.tex1.w, 0.0) * silhouetteFeather;
 
     // Exact `lines1.fpo` (`10@0e0..12@110`) balance with smooth glossy highlights:
-    float body = (0.0042 * pow(oneMinusCos, 1.85) + ribbonBorderAccent) * mix(0.92, 1.08, stripe);
+    // (configurator: `material2.z` = body fill, `material.x` = boundary brightness)
+    float body = ((0.0042 * u.material2.z) * pow(oneMinusCos, 1.85) + ribbonBorderAccent) * mix(0.92, 1.08, stripe);
     float rim = u.fresnel * (pow(fl.b, 1.75) * 0.260 + silkFresnel * 0.200 + satinFoldSheen);
-    float caustic = u.brightness * (fl.r * 0.220 * mix(0.84, 1.16, stripe) * causticAA + silkBoundaryLine * 0.165);
+    float caustic = u.brightness * (fl.r * 0.220 * mix(0.84, 1.16, stripe) * causticAA + silkBoundaryLine * 0.165) * u.material.x;
     float specContribution = (0.68 + 0.50 * u.brightness) * silkSpec;
 
     float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
@@ -500,8 +568,75 @@ fragment float4 wave_fragment(
     return float4(outBodyRim, outSpec, totalEnergy, overlapAlpha);
 }
 
+struct WaveTintPair {
+    float3 body;            // tint of the rim / caustic / body energy (`.r` of `waveAccumTex`)
+    float3 spec;            // tint of the clearcoat gloss energy (`.g` of `waveAccumTex`)
+};
+
+// Background-adaptive PS3 wave tint at `uv` (+ configurator saturation, custom color, black-background tint, hue shift).
+// Sample the rendered background (`bgTex`) both locally and smoothly across the horizon so the translucent
+// silk-glass wave inherits a pastel/medium-tinted version of the background hue:
+// - Example: vivid red background `(1, 0, 0)` -> wave tint is medium-pinkish (`~1.0, 0.50, 0.56`), NEVER raw red!
+// - Pitch-black background `(0, 0, 0)` -> wave tint smoothly transitions to the authentic PS3 cool steel-blue
+//   (`~0.76, 0.81, 1.00`, matching `image-3.png`, `image-4.png`, `image-8.png`)!
+static WaveTintPair wave_tint_at(
+    texture2d<float> bgTex,
+    sampler linearClamp,
+    float2 uv,
+    constant WaveTintUniforms &t
+) {
+    float3 bgLocal = bgTex.sample(linearClamp, uv).rgb;
+    float3 bgAmbient =
+        bgTex.sample(linearClamp, clamp(uv + float2( 0.12,  0.08), 0.02, 0.98)).rgb * 0.35 +
+        bgTex.sample(linearClamp, clamp(uv + float2(-0.10, -0.06), 0.02, 0.98)).rgb * 0.25 +
+        bgTex.sample(linearClamp, float2(mix(uv.x, 0.68, 0.45), 0.68)).rgb * 0.40;
+    float3 bgRef = mix(bgLocal, bgAmbient, 0.45);
+
+    float bgPeak = max(bgRef.r, max(bgRef.g, bgRef.b));
+    float3 bgUnit = (bgPeak > 1e-4) ? (bgRef / bgPeak) : float3(1.0);
+    float3 bgHSV = rgb2hsv_ps3(bgUnit);
+
+    // Medium-pastel glass tint for colored backgrounds:
+    // Caps saturation around `0.42..0.48` and lifts white mixing so pure red (`S=1`) becomes medium-pinkish!
+    // Specular clearcoat tint stays pearlescent/wet (`S * 0.20`) so strong gloss gleams like liquid glass!
+    // (`waveColor.saturation` = `t.tint.y` scales both saturations)
+    float tintSat = t.tint.y;
+    float pastelSat = saturate(bgHSV.y * 0.46 * tintSat);
+    float3 coloredBodyTint = hsv2rgb_ps3(float3(bgHSV.x, pastelSat, 1.0));
+    coloredBodyTint = mix(coloredBodyTint, float3(1.0, 0.98, 1.0), 0.12);
+    float3 coloredSpecTint = hsv2rgb_ps3(float3(bgHSV.x, saturate(bgHSV.y * 0.20 * tintSat), 1.0));
+
+    // Authentic PS3 cool steel-blue / ice-sapphire wave tint on a completely black background (`image-3,4,8`),
+    // `waveColor.blackTint` (defaults `0.75, 0.81, 1.00` / `0.87, 0.92, 1.00`)
+    float3 blackBodyTint = t.blackBody.rgb;
+    float3 blackSpecTint = t.blackSpec.rgb;
+
+    // Smoothly transition from PS3 cool-blue on pitch-black (`bgPeak < 0.01`) to background-matched pastel tint
+    float hasColorBg = smoothstep(0.008, 0.075, bgPeak);
+    WaveTintPair pair;
+    pair.body = mix(blackBodyTint, coloredBodyTint, hasColorBg);
+    pair.spec = mix(blackSpecTint, coloredSpecTint, hasColorBg);
+
+    // `waveColor.mode = custom`: blend toward the user hue (brightness stays with the wave intensity controls)
+    if (t.customColor.w > 0.0) {
+        float3 custom = t.customColor.rgb;
+        float customPeak = max(custom.r, max(custom.g, custom.b));
+        float3 customUnit = (customPeak > 1e-4) ? (custom / customPeak) : float3(1.0);
+        float3 customSpec = mix(customUnit, float3(1.0), 0.55);
+        pair.body = mix(pair.body, customUnit, t.customColor.w);
+        pair.spec = mix(pair.spec, customSpec, t.customColor.w);
+    }
+    // `waveColor.hueShift` (turns)
+    if (t.tint.z != 0.0) {
+        pair.body = hue_rotate_ps3(pair.body, t.tint.z);
+        pair.spec = hue_rotate_ps3(pair.spec, t.tint.z);
+    }
+    return pair;
+}
+
 fragment float4 wave_only_composite_fragment(
     FullscreenVarying in [[stage_in]],
+    constant WaveTintUniforms &t [[buffer(0)]],
     texture2d<float> waveAccumTex [[texture(0)]],
     texture2d<float> bgTex [[texture(1)]],
     sampler linearClamp [[sampler(0)]]
@@ -517,9 +652,11 @@ fragment float4 wave_only_composite_fragment(
 
     // Slightly widened sub-pixel radii (`1.30 / 2.70 px`, was `1.10 / 2.25`) + wider micro-bloom ring
     // (`r3 = 4.50 px`, was `3.85`), all scaled with the display resolution:
-    float2 r1 = px * (1.30 * resScale);
-    float2 r2 = px * (2.70 * resScale);
-    float2 r3 = px * (4.50 * resScale);
+    // (configurator: `t.edge.x` = edge AA radius, `t.tint.x` = halo radius)
+    float aaRadius = t.edge.x;
+    float2 r1 = px * (1.30 * resScale * aaRadius);
+    float2 r2 = px * (2.70 * resScale * aaRadius);
+    float2 r3 = px * (4.50 * resScale * t.tint.x);
 
     float2 c0 = waveAccumTex.sample(linearClamp, in.uv).rg;
 
@@ -547,8 +684,8 @@ fragment float4 wave_only_composite_fragment(
     // Tangent runs strictly ALONG the wave border (smoothing any staircase jaggies without blurring across the rim!)
     float2 tangentDir = float2(-nrmDir.y, nrmDir.x);
 
-    float2 tanStep1 = tangentDir * px * (1.50 * resScale);
-    float2 tanStep2 = tangentDir * px * (3.05 * resScale);
+    float2 tanStep1 = tangentDir * px * (1.50 * resScale * aaRadius);
+    float2 tanStep2 = tangentDir * px * (3.05 * resScale * aaRadius);
     float2 tP1 = waveAccumTex.sample(linearClamp, in.uv + tanStep1).rg;
     float2 tN1 = waveAccumTex.sample(linearClamp, in.uv - tanStep1).rg;
     float2 tP2 = waveAccumTex.sample(linearClamp, in.uv + tanStep2).rg;
@@ -597,52 +734,25 @@ fragment float4 wave_only_composite_fragment(
     // (sigma ≈ 1.7 px × resScale), blended 12% into the interior and 20% onto contours, so the wave body and its
     // boundaries read a touch softer / dreamier while glossy highlights keep their shape.
     float2 silkSoftBlur = c0 * 0.20 + ring1Avg * 0.36 + ring2Avg * 0.28 + bloomRing * 0.16;
-    float softBlurMix = 0.12 + 0.08 * edgeFactor;
+    // (`waveEdges.blur` = `t.edge.z`)
+    float softBlurMix = saturate((0.12 + 0.08 * edgeFactor) * t.edge.z);
 
     // Stronger luminous wave micro-bloom (`еще немного bloom`): lower knee + ~40% more halo gain around crests
-    float2 softWaveBloom = max(bloomRing - float2(0.036, 0.018), 0.0) * float2(0.135, 0.175);
+    // (`waveEdges.halo` = `t.edge.w`)
+    float2 softWaveBloom = max(bloomRing - float2(0.036, 0.018), 0.0) * (float2(0.135, 0.175) * t.edge.w);
 
-    float2 waveBase = mix(crispBase, edgeCushion, edgeFactor * 0.94);
+    // (`waveEdges.aaStrength` = `t.edge.y`)
+    float2 waveBase = mix(crispBase, edgeCushion, saturate(edgeFactor * 0.94 * t.edge.y));
     float2 w = max(mix(waveBase, silkSoftBlur, softBlurMix) + softWaveBloom, 0.0);
 
-    // Sample the rendered background (`bgTex`) both locally and smoothly across the horizon so the translucent
-    // silk-glass wave inherits a pastel/medium-tinted version of the background hue:
-    // - Example: vivid red background `(1, 0, 0)` -> wave tint is medium-pinkish (`~1.0, 0.50, 0.56`), NEVER raw red!
-    // - Pitch-black background `(0, 0, 0)` -> wave tint smoothly transitions to the authentic PS3 cool steel-blue
-    //   (`~0.76, 0.81, 1.00`, matching `image-3.png`, `image-4.png`, `image-8.png`)!
-    float3 bgLocal = bgTex.sample(linearClamp, in.uv).rgb;
-    float3 bgAmbient =
-        bgTex.sample(linearClamp, clamp(in.uv + float2( 0.12,  0.08), 0.02, 0.98)).rgb * 0.35 +
-        bgTex.sample(linearClamp, clamp(in.uv + float2(-0.10, -0.06), 0.02, 0.98)).rgb * 0.25 +
-        bgTex.sample(linearClamp, float2(mix(in.uv.x, 0.68, 0.45), 0.68)).rgb * 0.40;
-    float3 bgRef = mix(bgLocal, bgAmbient, 0.45);
+    WaveTintPair waveTint = wave_tint_at(bgTex, linearClamp, in.uv, t);
+    float3 tintedWave = w.x * waveTint.body + w.y * waveTint.spec;
 
-    float bgPeak = max(bgRef.r, max(bgRef.g, bgRef.b));
-    float3 bgUnit = (bgPeak > 1e-4) ? (bgRef / bgPeak) : float3(1.0);
-    float3 bgHSV = rgb2hsv_ps3(bgUnit);
-
-    // Medium-pastel glass tint for colored backgrounds:
-    // Caps saturation around `0.42..0.48` and lifts white mixing so pure red (`S=1`) becomes medium-pinkish!
-    // Specular clearcoat tint stays pearlescent/wet (`S * 0.20`) so strong gloss gleams like liquid glass!
-    float pastelSat = saturate(bgHSV.y * 0.46);
-    float3 coloredBodyTint = hsv2rgb_ps3(float3(bgHSV.x, pastelSat, 1.0));
-    coloredBodyTint = mix(coloredBodyTint, float3(1.0, 0.98, 1.0), 0.12);
-    float3 coloredSpecTint = hsv2rgb_ps3(float3(bgHSV.x, saturate(bgHSV.y * 0.20), 1.0));
-
-    // Authentic PS3 cool steel-blue / ice-sapphire wave tint on a completely black background (`image-3,4,8`)!
-    float3 blackBodyTint = float3(0.75, 0.81, 1.00);
-    float3 blackSpecTint = float3(0.87, 0.92, 1.00);
-
-    // Smoothly transition from PS3 cool-blue on pitch-black (`bgPeak < 0.01`) to background-matched pastel tint
-    float hasColorBg = smoothstep(0.008, 0.075, bgPeak);
-    float3 bodyTint = mix(blackBodyTint, coloredBodyTint, hasColorBg);
-    float3 specTint = mix(blackSpecTint, coloredSpecTint, hasColorBg);
-
-    float3 tintedWave = w.x * bodyTint + w.y * specTint;
-
-    // Gloss-preserving soft-knee optical glass compression across overlapping wave layers:
+    // Gloss-preserving soft-knee optical glass compression across overlapping wave layers
+    // (`waveColor.overlap` = `t.tint.w`, 0 = no compression):
     float peak = max(tintedWave.r, max(tintedWave.g, tintedWave.b));
-    float3 compressed = tintedWave / (1.0 + 0.65 * peak + 0.25 * tintedWave);
+    float overlapK = t.tint.w;
+    float3 compressed = tintedWave / (1.0 + (0.65 * overlapK) * peak + (0.25 * overlapK) * tintedWave);
     return float4(compressed, 0.0);
 }
 
@@ -692,8 +802,9 @@ vertex ParticleVarying particle_vertex(
     // Near & Far defocus curves from particles_quads.vpo (gentle PS3 micro-glint scale!)
     float nearDelta = saturate((u.focusNear.x - dist) / max(u.focusNear.y * 4.5, 0.8));
     float farDelta = saturate((dist - u.focusFar.x) / max(u.focusFar.y * 3.5, 0.8));
-    float nearBlur = pow(nearDelta, max(u.focusNear.z, 1.4));
-    float farBlur = pow(farDelta, max(u.focusFar.z, 1.4));
+    // (`particles.bokeh` = `u.look.w` scales both defocus curves)
+    float nearBlur = saturate(pow(nearDelta, max(u.focusNear.z, 1.4)) * u.look.w);
+    float farBlur = saturate(pow(farDelta, max(u.focusFar.z, 1.4)) * u.look.w);
     float coc = saturate(nearBlur + farBlur);
 
     // Authentic PS3 XMB delicate dust mote sizing (`PARTICLES.mnu` `size middle = 0.0536`, `PARTICLES_SPE.mnu` `+0.0219`,
@@ -718,7 +829,8 @@ vertex ParticleVarying particle_vertex(
     // Motes drift softly at low baseline visibility and flash brightly when their tumbling facet aligns toward camera/light!
     float darkness = 1.0 / (1.0 + nearBlur * (u.focusNear.w * 0.62) + farBlur * (u.focusFar.w * 0.52));
     float facetAlign = abs(dot(discNormal, normalize(-toCam)));
-    float glint = 0.16 + 0.34 * facetAlign + 0.85 * pow(facetAlign, 5.0);
+    // (`particles.glint` = `u.look.x` flash strength, `particles.glintSharpness` = `u.look.y` facet exponent scale)
+    float glint = 0.16 + 0.34 * facetAlign * u.look.x + 0.85 * pow(facetAlign, 5.0 * u.look.y) * u.look.x;
     float finalAlpha = lifeAlpha * u.sizeParams.w * darkness * glint;
 
     ParticleVarying out;
@@ -734,8 +846,10 @@ vertex ParticleVarying particle_vertex(
 fragment float4 particle_fragment(
     ParticleVarying in [[stage_in]],
     constant ParticleUniforms &u [[buffer(0)]],
+    constant WaveTintUniforms &t [[buffer(1)]],
     texture2d<float> iridescentTex [[texture(0)]],
     texture2d<float> pointTex [[texture(1)]],
+    texture2d<float> bgTex [[texture(2)]],
     sampler linearClamp [[sampler(0)]]
 ) {
     float2 centered = in.quadUV - 0.5;
@@ -748,7 +862,7 @@ fragment float4 particle_fragment(
     // Sample authentic PS3 `point.tga` (64x64 crisp star-point falloff) for focused motes,
     // and transition to a delicate micro-bokeh disc only when defocused (`coc > 0`)
     float pointProfile = pointTex.sample(linearClamp, in.quadUV).r;
-    float crispPinpoint = pow(max(pointProfile, 0.0), 1.65);
+    float crispPinpoint = pow(max(pointProfile, 0.0), 1.65 / u.look.z); // `particles.softness` = `u.look.z`
 
     float softDisc = 1.0 - smoothstep(0.35, 1.0, r);
     float microRing = smoothstep(0.48, 0.78, r) * (1.0 - smoothstep(0.78, 1.0, r)) * 0.28;
@@ -771,10 +885,33 @@ fragment float4 particle_fragment(
     float spec = pow(ndoth, max(u.shadeParams.x * 1.15, 22.0)) * (u.shadeParams.y * 0.068);
     float diff = ndotl * (u.shadeParams.z * 0.085);
 
+    // Sparkle base color (`particles.colorMode` = `u.look2.z`): 0 = PS3 silver-pearl, 1 = the wave tint under the mote
+    // (same `wave_tint_at` as the wave composite), 2 = custom color; `u.tintColor.w` = color strength
+    float3 baseTint = float3(1.0);
+    int colorMode = int(u.look2.z + 0.5);
+    if (colorMode == 1) {
+        float2 bgDims = float2(bgTex.get_width(), bgTex.get_height());
+        float2 screenUV = saturate(in.position.xy / max(bgDims, float2(1.0)));
+        WaveTintPair under = wave_tint_at(bgTex, linearClamp, screenUV, t);
+        baseTint = mix(float3(1.0), under.body, u.tintColor.w);
+    } else if (colorMode == 2) {
+        float3 custom = u.tintColor.rgb;
+        float customPeak = max(custom.r, max(custom.g, custom.b));
+        float3 customUnit = (customPeak > 1e-4) ? (custom / customPeak) : float3(1.0);
+        baseTint = mix(float3(1.0), customUnit, u.tintColor.w);
+    }
+
     // Fine silver-pearl PS3 dust sparkle (`proc_iridescent.tga`) with crisp HDR glint flash (`eLHweLgZkL0`)
-    float3 rainbowTint = mix(float3(1.0), iridSample * 1.32, 0.34);
+    // (`particles.iridescence` = `u.look2.x`)
+    float3 rainbowTint = mix(baseTint, iridSample * 1.32 * baseTint, saturate(0.34 * u.look2.x));
     float lum = (0.38 + diff + spec) * in.dofParams.z;
     float3 color = rainbowTint * lum * shape * in.dofParams.y * (1.20 + u.extraParams.z * 1.80);
+
+    // `particles.glow` = `u.look2.y`: scales only the HDR overshoot above white (what feeds the glare halo)
+    if (u.look2.y != 1.0) {
+        float3 overshoot = max(color - 1.0, 0.0);
+        color = min(color, float3(1.0)) + overshoot * u.look2.y;
+    }
 
     return float4(max(color, 0.0), saturate(shape * in.dofParams.y));
 }
@@ -823,7 +960,9 @@ fragment float4 gaussian_blur_fragment(
     float2 stepUV = p.texelSize * p.blurDir;
     float3 acc = srcTex.sample(linearClamp, in.uv).rgb * k.centerWeight.rgb;
 
-    for (int i = 0; i < 8; ++i) {
+    // `centerWeight.w` = active tap pairs: 8 (17 texels) for the PS3 look, up to 16 (33 texels) for `glow.radius > 1`
+    int tapPairs = clamp(int(k.centerWeight.w + 0.5), 1, 16);
+    for (int i = 0; i < tapPairs; ++i) {
         float2 off = stepUV * (2.0 * float(i) + 1.5);
         float3 pairSum = srcTex.sample(linearClamp, in.uv + off).rgb + srcTex.sample(linearClamp, in.uv - off).rgb;
         acc += pairSum * k.tapWeights[i].rgb;
@@ -863,7 +1002,7 @@ fragment float4 composite_tonemap_fragment(
     float3 tent = sC * 0.25 + (sN + sS + sW + sE) * 0.125 + (sNW + sNE + sSW + sSE) * 0.0625;
     float3 edgeDiff = abs(sC - tent);
     float edgeContrast = max(edgeDiff.r, max(edgeDiff.g, edgeDiff.b));
-    float edgeSoftness = smoothstep(0.009, 0.19, edgeContrast) * 0.60;
+    float edgeSoftness = smoothstep(0.009, 0.19, edgeContrast) * (0.60 * p.extra.x); // `glow.smoothing`
     float3 scene = mix(sC, tent, edgeSoftness);
 
     float3 h4 = max(scene * p.exposure, 0.0);

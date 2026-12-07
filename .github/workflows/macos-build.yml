@@ -33,6 +33,12 @@ jobs:
           lipo -info dist/OSXMB.app/Contents/MacOS/OSXMB | tee -a build.log
           ls -lh dist/OSXMB.app/Contents/MacOS/OSXMB dist/OSXMB.app/Contents/Resources/ | tee -a build.log
 
+      - name: Configurator Self-Test (tuning registry, .osxmb codec, uniform layouts)
+        run: |
+          set -o pipefail
+          dist/OSXMB.app/Contents/MacOS/OSXMB --selftest 2>&1 | tee -a build.log
+          plutil -lint dist/OSXMB.app/Contents/Info.plist | tee -a build.log
+
       - name: Validate Metal Shader Syntax & Bundle Integrity
         run: |
           set -o pipefail

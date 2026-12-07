@@ -69,16 +69,6 @@ public final class XMBSettings: ObservableObject {
         didSet { defaults.set(selectedPresetName, forKey: "selectedPresetName") }
     }
 
-    /// PS3 FFD deformation shader index (`0...3` from `ffd_shader0..3.fpo`)
-    @Published public var ffdShaderMode: Int {
-        didSet { defaults.set(ffdShaderMode, forKey: "ffdShaderMode") }
-    }
-
-    /// -1 = use preset's FFD shader, 0..3 = override FFD shader
-    @Published public var overrideFFDShader: Bool {
-        didSet { defaults.set(overrideFFDShader, forKey: "overrideFFDShader") }
-    }
-
     @Published public var customColorRed: Double {
         didSet { defaults.set(customColorRed, forKey: "customColorRed") }
     }
@@ -89,29 +79,24 @@ public final class XMBSettings: ObservableObject {
         didSet { defaults.set(customColorBlue, forKey: "customColorBlue") }
     }
 
-    @Published public var showParticles: Bool {
-        didSet { defaults.set(showParticles, forKey: "showParticles") }
+    /// Every fine-grained look parameter of the waves, sparkles, glow & background (configurator).
+    /// All defaults reproduce the reference PS3 look; persisted (debounced) as an `*.osxmb` JSON document.
+    @Published public var tuning: XMBTuning {
+        didSet { scheduleTuningSave() }
     }
 
-    @Published public var particleDensity: Double {
-        didSet { defaults.set(particleDensity, forKey: "particleDensity") }
+    /// Display name of the current look (written into exported config files).
+    @Published public var tuningName: String {
+        didSet { defaults.set(tuningName, forKey: Self.tuningNameKey) }
     }
 
-    @Published public var particleSizeMultiplier: Double {
-        didSet { defaults.set(particleSizeMultiplier, forKey: "particleSizeMultiplier") }
+    /// Whether config export/import also carries the background theme (color mode, month, preset, custom color).
+    @Published public var includeThemeInConfig: Bool {
+        didSet { defaults.set(includeThemeInConfig, forKey: "includeThemeInConfig") }
     }
 
-    @Published public var enableHDRGlare: Bool {
-        didSet { defaults.set(enableHDRGlare, forKey: "enableHDRGlare") }
-    }
-
-    @Published public var waveSpeedMultiplier: Double {
-        didSet { defaults.set(waveSpeedMultiplier, forKey: "waveSpeedMultiplier") }
-    }
-
-    @Published public var brightnessMultiplier: Double {
-        didSet { defaults.set(brightnessMultiplier, forKey: "brightnessMultiplier") }
-    }
+    /// Temporary A/B comparison against the reference PS3 look (configurator, not persisted).
+    @Published public var isComparingToReference: Bool = false
 
     @Published public var targetFPS: Int {
         didSet { defaults.set(targetFPS, forKey: "targetFPS") }
@@ -164,17 +149,10 @@ public final class XMBSettings: ObservableObject {
             "selectedMonth": Calendar.current.component(.month, from: Date()),
             "timeOfDayChoice": XMBTimeOfDayChoice.auto.rawValue,
             "selectedPresetName": "day",
-            "ffdShaderMode": 1,
-            "overrideFFDShader": false,
             "customColorRed": 0.12,
             "customColorGreen": 0.36,
             "customColorBlue": 0.78,
-            "showParticles": true,
-            "particleDensity": 1.0,
-            "particleSizeMultiplier": 1.0,
-            "enableHDRGlare": true,
-            "waveSpeedMultiplier": 1.0,
-            "brightnessMultiplier": 1.0,
+            "includeThemeInConfig": true,
             "targetFPS": 60,
             "pauseOnBatteryPowerSave": true,
             "launchAtLogin": false
@@ -185,17 +163,12 @@ public final class XMBSettings: ObservableObject {
         self.selectedMonth = max(1, min(12, d.integer(forKey: "selectedMonth")))
         self.timeOfDayChoice = XMBTimeOfDayChoice(rawValue: d.string(forKey: "timeOfDayChoice") ?? "") ?? .auto
         self.selectedPresetName = d.string(forKey: "selectedPresetName") ?? "day"
-        self.ffdShaderMode = max(0, min(3, d.integer(forKey: "ffdShaderMode")))
-        self.overrideFFDShader = d.bool(forKey: "overrideFFDShader")
         self.customColorRed = d.double(forKey: "customColorRed")
         self.customColorGreen = d.double(forKey: "customColorGreen")
         self.customColorBlue = d.double(forKey: "customColorBlue")
-        self.showParticles = d.bool(forKey: "showParticles")
-        self.particleDensity = d.double(forKey: "particleDensity")
-        self.particleSizeMultiplier = d.double(forKey: "particleSizeMultiplier") > 0 ? d.double(forKey: "particleSizeMultiplier") : 1.0
-        self.enableHDRGlare = d.bool(forKey: "enableHDRGlare")
-        self.waveSpeedMultiplier = d.double(forKey: "waveSpeedMultiplier")
-        self.brightnessMultiplier = d.double(forKey: "brightnessMultiplier")
+        self.tuning = XMBSettings.loadPersistedTuning(from: d)
+        self.tuningName = d.string(forKey: Self.tuningNameKey) ?? "Мой вид OSXMB"
+        self.includeThemeInConfig = d.bool(forKey: "includeThemeInConfig")
         self.targetFPS = [30, 60, 120].contains(d.integer(forKey: "targetFPS")) ? d.integer(forKey: "targetFPS") : 60
         self.pauseOnBatteryPowerSave = d.bool(forKey: "pauseOnBatteryPowerSave")
         self.launchAtLogin = d.bool(forKey: "launchAtLogin")
@@ -203,6 +176,98 @@ public final class XMBSettings: ObservableObject {
 
     public var customColorSIMD: SIMD3<Float> {
         SIMD3<Float>(Float(customColorRed), Float(customColorGreen), Float(customColorBlue))
+    }
+
+    // MARK: - Configurator Look (tuning) Persistence
+
+    private static let tuningDefaultsKey = "visualTuning.v1"
+    private static let tuningNameKey = "visualTuningName"
+    private var tuningSaveWorkItem: DispatchWorkItem?
+
+    /// Look actually rendered right now (the PS3 reference while the configurator A/B comparison is held).
+    public var effectiveTuning: XMBTuning {
+        isComparingToReference ? XMBTuning.defaults : tuning
+    }
+
+    /// Current background theme as stored in config files.
+    public var themeSnapshot: XMBThemeSnapshot {
+        XMBThemeSnapshot(
+            colorMode: colorMode,
+            month: selectedMonth,
+            timeOfDay: timeOfDayChoice,
+            presetName: selectedPresetName,
+            customColor: XMBColorRGB(r: customColorRed, g: customColorGreen, b: customColorBlue)
+        )
+    }
+
+    public func applyTheme(_ theme: XMBThemeSnapshot) {
+        colorMode = theme.colorMode
+        selectedMonth = max(1, min(12, theme.month))
+        timeOfDayChoice = theme.timeOfDay
+        selectedPresetName = theme.presetName
+        let color = theme.customColor.clamped
+        customColorRed = color.r
+        customColorGreen = color.g
+        customColorBlue = color.b
+    }
+
+    /// Config document of the current look (+ theme when `includeTheme`).
+    public func makeConfigDocument(includeTheme: Bool) -> XMBConfigDocument {
+        XMBConfigDocument(name: tuningName, tuning: tuning, theme: includeTheme ? themeSnapshot : nil)
+    }
+
+    private func scheduleTuningSave() {
+        tuningSaveWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.saveTuningNow()
+        }
+        tuningSaveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
+    }
+
+    /// Writes the look to `UserDefaults` immediately (also called on quit / configurator close).
+    public func saveTuningNow() {
+        tuningSaveWorkItem?.cancel()
+        tuningSaveWorkItem = nil
+        let document = XMBConfigDocument(name: tuningName, tuning: tuning, theme: nil)
+        defaults.set(XMBConfigFile.encode(document), forKey: Self.tuningDefaultsKey)
+    }
+
+    private static func loadPersistedTuning(from d: UserDefaults) -> XMBTuning {
+        if let data = d.data(forKey: tuningDefaultsKey),
+           let decoded = try? XMBConfigFile.decode(data) {
+            return decoded.0.tuning
+        }
+
+        // First launch with the configurator: migrate the former popover-only settings (pre-configurator builds).
+        var t = XMBTuning()
+        if d.object(forKey: "showParticles") != nil {
+            t.particlesEnabled = d.bool(forKey: "showParticles")
+        }
+        if d.object(forKey: "particleDensity") != nil {
+            // Old builds capped the active motes at 960 (= 100%), so higher legacy values looked like 100%.
+            t.particleDensity = min(d.double(forKey: "particleDensity"), 1.0)
+        }
+        if d.object(forKey: "particleSizeMultiplier") != nil, d.double(forKey: "particleSizeMultiplier") > 0 {
+            t.particleSize = d.double(forKey: "particleSizeMultiplier")
+        }
+        if d.object(forKey: "enableHDRGlare") != nil {
+            t.hdrGlare = d.bool(forKey: "enableHDRGlare")
+        }
+        if d.object(forKey: "waveSpeedMultiplier") != nil, d.double(forKey: "waveSpeedMultiplier") > 0 {
+            let legacySpeed = d.double(forKey: "waveSpeedMultiplier")
+            t.waveSpeed = legacySpeed
+            // Old builds also ran the sparkles at `max(waveSpeed, 0.25)`; keep that look after migration
+            t.particleTimeScale = max(legacySpeed, 0.25)
+        }
+        if d.object(forKey: "brightnessMultiplier") != nil, d.double(forKey: "brightnessMultiplier") > 0 {
+            t.exposure = d.double(forKey: "brightnessMultiplier")
+        }
+        if d.bool(forKey: "overrideFFDShader") {
+            t.ffdMode = max(0, min(3, d.integer(forKey: "ffdShaderMode")))
+        }
+        t.sanitize()
+        return t
     }
 
     private func updateLaunchAtLogin(_ enabled: Bool) {

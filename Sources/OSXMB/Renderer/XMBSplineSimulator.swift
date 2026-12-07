@@ -43,6 +43,27 @@ public final class XMBSplineSimulator {
         var foldScale: Float
         var ffdPhaseShift: Float
         var radianceWeight: Float
+        /// Multiplier of the per-sheet longitudinal shift of the throat / loop centers (configurator layer spread).
+        var shiftScale: Float = 1.0
+    }
+
+    /// Configurator controls of the wave shape, layers & camera (`XMBTuning.waveMotion/waveShape`).
+    /// Every default is an exact identity of the reference PS3 look.
+    public struct WaveShapeTuning: Equatable {
+        public var inertia: Float = 1.0
+        public var turbulence: Float = 1.0
+        public var amplitude: Float = 1.0
+        public var foldDepth: Float = 1.0
+        public var ribbonWidth: Float = 1.0
+        public var layerSpread: Float = 1.0
+        public var layerGains = SIMD3<Float>(repeating: 1.0)
+        public var activeSheets: Int = 3
+        public var offset = SIMD2<Float>(repeating: 0.0)
+        public var zoom: Float = 1.0
+        public var rollDegrees: Float = 0.0
+        public var pitchDegrees: Float = 0.0
+
+        public init() {}
     }
 
     private static let layerSpecs: [SheetLayerSpec] = [
@@ -121,6 +142,32 @@ public final class XMBSplineSimulator {
     private var ffdTime: Float = 0.0
     private var clothPhase: Float = 2.2
     private var initialized: Bool = false
+    private var shape = WaveShapeTuning()
+    private var hasAppliedShape: Bool = false
+
+    /// Sheets tessellated in the latest `update` (`waveShape.layers`, 1...3). Sheets are stored contiguously,
+    /// so the first `activeVertexCount` vertices / `activeIndexCount` indices are exactly the visible layers.
+    public private(set) var activeSheetCount: Int = 3
+
+    public var activeVertexCount: Int {
+        activeSheetCount * (numU + 1) * (numV + 1)
+    }
+
+    public var activeIndexCount: Int {
+        activeSheetCount * numU * numV * 6
+    }
+
+    /// Layer spec with the configurator shape applied (`* 1.0` everywhere at defaults -> bit-identical PS3 sheet).
+    private func shapedSpec(_ sheet: Int) -> SheetLayerSpec {
+        var spec = Self.layerSpecs[sheet]
+        spec.heightScale = spec.heightScale * shape.ribbonWidth
+        spec.foldScale = spec.foldScale * shape.foldDepth
+        spec.yOffset = spec.yOffset * shape.layerSpread
+        spec.zOffset = spec.zOffset * shape.layerSpread
+        spec.shiftScale = shape.layerSpread
+        spec.radianceWeight = spec.radianceWeight * shape.layerGains[sheet]
+        return spec
+    }
 
     public init(numU: Int = 320, numV: Int = 160) {
         self.numU = numU
@@ -261,7 +308,7 @@ public final class XMBSplineSimulator {
         clothPhase = 2.2
         let ctrlPerSheet = ctrlCols * ctrlRows
         for s in 0..<sheetCount {
-            let spec = Self.layerSpecs[s]
+            let spec = shapedSpec(s)
             let sheetBase = s * ctrlPerSheet
             let sPhase = clothPhase * spec.speedScale + spec.phaseOffset
             for r in 0..<ctrlRows {
@@ -295,7 +342,7 @@ public final class XMBSplineSimulator {
         let uFunnel = max(u - 0.21, 0.0) / 0.105
         let leftFunnel = expf(-(uFunnel * uFunnel))
 
-        let sheetShift = Float(sheetIndex - 1)
+        let sheetShift = Float(sheetIndex - 1) * spec.shiftScale
         let throatCenter: Float = 0.39 + sheetShift * 0.025
         let uThroat = (u - throatCenter) / 0.115
         let throat = expf(-(uThroat * uThroat))
@@ -492,10 +539,15 @@ public final class XMBSplineSimulator {
         dt: Float,
         aspect: Float,
         params: XMBResolvedParams,
-        ffdModeOverride: Int? = nil
+        ffdModeOverride: Int? = nil,
+        shape newShape: WaveShapeTuning = WaveShapeTuning()
     ) {
-        if !initialized {
+        shape = newShape
+        activeSheetCount = min(max(newShape.activeSheets, 1), sheetCount)
+        if !initialized || !hasAppliedShape {
+            // First frame: start the cloth directly in the configured shape instead of springing into it
             resetClothState()
+            hasAppliedShape = true
         }
 
         let clampedDt = min(max(dt, 0.0), 1.0 / 20.0)
@@ -534,9 +586,10 @@ public final class XMBSplineSimulator {
         }
 
         // 2. Step `3 × 19 × 19` Cloth Control Points (`TENSION`, `DAMPING`, `PERTURBATION`)
+        // (all 3 sheets keep simulating even when fewer layers are drawn, so re-enabling a layer is seamless)
         let ctrlPerSheet = ctrlCols * ctrlRows
         for s in 0..<sheetCount {
-            let spec = Self.layerSpecs[s]
+            let spec = shapedSpec(s)
             let sheetBase = s * ctrlPerSheet
             let sPhase = clothPhase * spec.speedScale + spec.phaseOffset
             for r in 0..<ctrlRows {
@@ -550,15 +603,18 @@ public final class XMBSplineSimulator {
         }
 
         if clampedDt > 1e-6 {
-            let springK = 5.4 + params.tension * 5.8
-            let neighborK: Float = 4.6 + params.tension * 3.2
+            // Configurator `waveMotion.inertia` divides the spring stiffness (heavier silk lags & glides more)
+            let inertia = max(shape.inertia, 0.05)
+            let springK = (5.4 + params.tension * 5.8) / inertia
+            let neighborK: Float = (4.6 + params.tension * 3.2) / inertia
             let rawDamp = min(max(params.damping * 140.0, 0.032), 0.16)
             let dampFactor = powf(1.0 - rawDamp, clampedDt * 60.0)
             // Keep cloth micro-perturbation gentle so silk ribbons glide smoothly without jitter!
-            let pertAmp = min(params.perturbation * 0.075, 0.032)
+            // (`waveMotion.turbulence` scales it linearly, 0 = perfectly smooth glide)
+            let pertAmp = min(params.perturbation * 0.075, 0.032) * max(shape.turbulence, 0.0)
 
             for s in 0..<sheetCount {
-                let spec = Self.layerSpecs[s]
+                let spec = shapedSpec(s)
                 let sheetBase = s * ctrlPerSheet
                 let sPhase = clothPhase * spec.speedScale + spec.phaseOffset
 
@@ -618,6 +674,20 @@ public final class XMBSplineSimulator {
 
         let camTrans = SIMD3<Float>(params.pos.x, params.pos.y - 0.24, params.pos.z)
 
+        // Configurator camera (`waveShape.pitch/roll/offsetX/offsetY`), applied in view space so the tessellated
+        // surface AND the sparkles spawned on it follow: tilt about the horizontal axis through the ribbon center,
+        // then roll about the view axis (= screen center), then shift. Skipped entirely at the PS3 defaults.
+        let rollRad = shape.rollDegrees * (.pi / 180.0)
+        let pitchRad = shape.pitchDegrees * (.pi / 180.0)
+        let cameraShift = SIMD3<Float>(shape.offset.x, shape.offset.y, 0.0)
+        let hasCameraTweak = rollRad != 0.0 || pitchRad != 0.0 || shape.offset.x != 0.0 || shape.offset.y != 0.0
+        let pitchPivot = SIMD3<Float>(0.0, camTrans.y + 0.30, camTrans.z + 1.20)
+        let pitchQuat = simd_quatf(angle: pitchRad, axis: SIMD3<Float>(1.0, 0.0, 0.0))
+        let rollQuat = simd_quatf(angle: rollRad, axis: SIMD3<Float>(0.0, 0.0, 1.0))
+        let pitchMat = simd_matrix3x3(pitchQuat)
+        let rollMat = simd_matrix3x3(rollQuat)
+        let amplitude = shape.amplitude
+
         for s in 0..<sheetCount {
             let sheetBase = s * ctrlPerSheet
             for i in 0..<ctrlPerSheet {
@@ -627,20 +697,30 @@ public final class XMBSplineSimulator {
                 let rawDisp = sampleFFDLattice(sheet: s, normPos: norm)
 
                 let uRamp = min(max((norm.x - 0.12) / 0.42, 0.0), 1.0)
-                let ffdYGain: Float = 0.28 + 0.20 * uRamp
+                // `waveShape.amplitude` scales the vertical FFD swing around its `0.18` center
+                let ffdYGain: Float = (0.28 + 0.20 * uRamp) * amplitude
                 let centeredDispY = (rawDisp.y - 0.18) * ffdYGain
                 let disp = SIMD3<Float>(rawDisp.x, centeredDispY, rawDisp.z)
 
                 let combined: SIMD3<Float> = norm + disp
                 let worldP: SIMD3<Float> = combined * effScale2
                 let rotated: SIMD3<Float> = rotMat * worldP
-                deformedViewCtrl[idx] = rotated + camTrans
+                var viewPt: SIMD3<Float> = rotated + camTrans
+                if hasCameraTweak {
+                    let rel: SIMD3<Float> = viewPt - pitchPivot
+                    let tilted: SIMD3<Float> = pitchMat * rel
+                    let pivoted: SIMD3<Float> = tilted + pitchPivot
+                    let rolled: SIMD3<Float> = rollMat * pivoted
+                    viewPt = rolled + cameraShift
+                }
+                deformedViewCtrl[idx] = viewPt
             }
         }
 
         // 4. Perspective Projection (`BACKGROUND.mnu FOVY = 71.846°`, Metal NDC Z in `[0, 1]`, right-handed `-Z`)
+        // (`waveShape.zoom` scales the focal length = zoom about the screen center, mirrored for the sparkles)
         let fovRad = min(max(params.fovyDegrees, 25.0), 120.0) * (.pi / 180.0)
-        let ys = 1.0 / tanf(fovRad * 0.5)
+        let ys = (1.0 / tanf(fovRad * 0.5)) * max(shape.zoom, 0.1)
         let effectiveAspect = max(aspect, 0.5)
         let xs = ys / effectiveAspect
         let zNear: Float = 0.15
@@ -654,8 +734,8 @@ public final class XMBSplineSimulator {
         vertices.withUnsafeMutableBufferPointer { outBuf in
             guard let outVertices = outBuf.baseAddress else { return }
 
-            for s in 0..<sheetCount {
-                let spec = Self.layerSpecs[s]
+            for s in 0..<activeSheetCount {
+                let spec = shapedSpec(s)
                 let ctrlSheetBase = s * ctrlPerSheet
                 let outSheetBase = s * vtxPerSheet
 

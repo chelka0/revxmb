@@ -4,6 +4,7 @@ import SwiftUI
 public struct XMBSettingsView: View {
     @ObservedObject var settings: XMBSettings = .shared
     let onTogglePreviewWindow: () -> Void
+    let onOpenConfigurator: () -> Void
     let onQuit: () -> Void
 
     private var customColorBinding: Binding<Color> {
@@ -27,9 +28,18 @@ public struct XMBSettingsView: View {
         )
     }
 
-    public init(onTogglePreviewWindow: @escaping () -> Void, onQuit: @escaping () -> Void) {
+    public init(
+        onTogglePreviewWindow: @escaping () -> Void,
+        onOpenConfigurator: @escaping () -> Void,
+        onQuit: @escaping () -> Void
+    ) {
         self.onTogglePreviewWindow = onTogglePreviewWindow
+        self.onOpenConfigurator = onOpenConfigurator
         self.onQuit = onQuit
+    }
+
+    private var modifiedCount: Int {
+        settings.tuning.modifiedCount()
     }
 
     public var body: some View {
@@ -111,38 +121,46 @@ public struct XMBSettingsView: View {
 
             Divider()
 
-            // Waves & Visual Pipeline Section
+            // Waves & Visual Pipeline Section (quick controls; the same values as in the configurator)
             VStack(alignment: .leading, spacing: 8) {
-                Text("Параметры рендерера PS3")
-                    .font(.subheadline.weight(.semibold))
+                HStack {
+                    Text("Параметры рендерера PS3")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if modifiedCount > 0 {
+                        Text("изменено: \(modifiedCount)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
-                Toggle("Мерцающие блестки (PS3 Sparkles)", isOn: $settings.showParticles)
-                if settings.showParticles {
+                Toggle("Мерцающие блестки (PS3 Sparkles)", isOn: $settings.tuning.particlesEnabled)
+                if settings.tuning.particlesEnabled {
                     HStack {
                         Text("Плотность блесток")
                             .font(.caption)
-                        Slider(value: $settings.particleDensity, in: 0.15...1.5)
-                        Text("\(Int(settings.particleDensity * 100))%")
+                        Slider(value: $settings.tuning.particleDensity, in: 0.0...2.0)
+                        Text("\(Int((settings.tuning.particleDensity * 100).rounded()))%")
                             .font(.caption.monospacedDigit())
                             .frame(width: 38, alignment: .trailing)
                     }
                     HStack {
                         Text("Размер блесток")
                             .font(.caption)
-                        Slider(value: $settings.particleSizeMultiplier, in: 0.4...2.0)
-                        Text("\(Int(settings.particleSizeMultiplier * 100))%")
+                        Slider(value: $settings.tuning.particleSize, in: 0.2...3.0)
+                        Text("\(Int((settings.tuning.particleSize * 100).rounded()))%")
                             .font(.caption.monospacedDigit())
                             .frame(width: 38, alignment: .trailing)
                     }
                 }
 
-                Toggle("HDR Glare & хроматическое свечение", isOn: $settings.enableHDRGlare)
+                Toggle("HDR Glare & хроматическое свечение", isOn: $settings.tuning.hdrGlare)
 
                 HStack {
                     Text("Скорость волн")
                         .font(.caption)
-                    Slider(value: $settings.waveSpeedMultiplier, in: 0.2...2.5)
-                    Text(String(format: "%.1fx", settings.waveSpeedMultiplier))
+                    Slider(value: $settings.tuning.waveSpeed, in: 0.1...3.0)
+                    Text(String(format: "%.1fx", settings.tuning.waveSpeed))
                         .font(.caption.monospacedDigit())
                         .frame(width: 38, alignment: .trailing)
                 }
@@ -150,22 +168,28 @@ public struct XMBSettingsView: View {
                 HStack {
                     Text("Яркость (Exposure)")
                         .font(.caption)
-                    Slider(value: $settings.brightnessMultiplier, in: 0.4...1.8)
-                    Text("\(Int(settings.brightnessMultiplier * 100))%")
+                    Slider(value: $settings.tuning.exposure, in: 0.4...1.8)
+                    Text("\(Int((settings.tuning.exposure * 100).rounded()))%")
                         .font(.caption.monospacedDigit())
                         .frame(width: 38, alignment: .trailing)
                 }
 
-                Toggle("Ручной выбор FFD-шейдера волны", isOn: $settings.overrideFFDShader)
-                if settings.overrideFFDShader {
-                    Picker("FFD Shader", selection: $settings.ffdShaderMode) {
-                        Text("FFD 0 — Soliton Pulse").tag(0)
-                        Text("FFD 1 — Classic XMB Silk").tag(1)
-                        Text("FFD 2 — Harmonic Ribbon").tag(2)
-                        Text("FFD 3 — Deep Calm").tag(3)
-                    }
-                    .controlSize(.small)
+                Picker("FFD-шейдер", selection: $settings.tuning.ffdMode) {
+                    Text("Как в пресете PS3").tag(-1)
+                    Text("FFD 0 — Soliton Pulse").tag(0)
+                    Text("FFD 1 — Classic XMB Silk").tag(1)
+                    Text("FFD 2 — Harmonic Ribbon").tag(2)
+                    Text("FFD 3 — Deep Calm").tag(3)
                 }
+                .font(.caption)
+                .controlSize(.small)
+
+                Button(action: onOpenConfigurator) {
+                    Label("Конфигуратор вида — волны, блестки, свечение…", systemImage: "slider.horizontal.3")
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.regular)
+                .help("Тонкая настройка более 80 параметров, готовые стили, экспорт и импорт конфигов (.osxmb)")
             }
 
             Divider()

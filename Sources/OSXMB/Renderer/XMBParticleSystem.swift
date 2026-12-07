@@ -37,13 +37,46 @@ public final class XMBParticleSystem {
         var phaseRate: Float
     }
 
+    /// Configurator controls of the sparkles (`XMBTuning.particles*`). Every default is an exact identity.
+    public struct SparkleTuning: Equatable {
+        public var density: Float = 1.0       // 1.0 = `referenceCount` (960) motes, up to 2.0
+        public var lifetime: Float = 1.0
+        public var spin: Float = 1.0
+        public var emitSpeed: Float = 1.0
+        public var cone: Float = 1.0
+        public var spread: Float = 1.0
+        public var fallingShare: Float = 0.1739 // `PARTICLES.mnu emit neg prob = 0.173899`
+        public var brownian: Float = 1.0
+        public var current: Float = 1.0
+        public var gravity: Float = 1.0
+        public var drag: Float = 1.0
+        public var twinkleSpeed: Float = 1.0
+        public var twinkleDepth: Float = 1.0
+        public var bigShare: Float = 1.0
+
+        public init() {}
+    }
+
+    /// Mote count of the reference PS3 look (`particles.density = 100%`).
+    public static let referenceCount: Int = 960
+
     public let maxParticles: Int
     private var states: [ParticleState] = []
     public private(set) var gpuInstances: [PackedParticleInstance] = []
+    /// Motes that were simulated in the latest `step` (instances `0..<activeCount` are the live ones).
+    public private(set) var activeCount: Int
+    private var previousActiveCount: Int
+    private var twinkleClock: Float = 0.0
     private var rngState: UInt64 = 0x5350_5552_535F_584D // "SPURS_XM"
 
-    public init(maxParticles: Int = 960) {
+    /// Time average of the PS3 twinkle curve `0.62 + 0.88 * pow(0.5 + 0.5 sin, 6)` (`E[x^6] = 0.2256`):
+    /// `particles.twinkleDepth` scales the flicker around it while keeping the average brightness.
+    private static let meanTwinkle: Float = 0.62 + 0.88 * 0.2256
+
+    public init(maxParticles: Int = 1920) {
         self.maxParticles = maxParticles
+        self.activeCount = min(maxParticles, Self.referenceCount)
+        self.previousActiveCount = maxParticles
         self.states.reserveCapacity(maxParticles)
         self.gpuInstances = Array(
             repeating: PackedParticleInstance(
@@ -55,10 +88,12 @@ public final class XMBParticleSystem {
         )
 
         let defaultParams = XMBResolvedParams()
+        let defaultTuning = SparkleTuning()
         for i in 0..<maxParticles {
-            var p = makeSpawnedParticle(params: defaultParams, splineVertices: nil)
+            var p = makeSpawnedParticle(params: defaultParams, tuning: defaultTuning, splineVertices: nil, spawnCount: 0)
             // Distribute initial ages & positions along a simulated warm-up interval so startup looks natural
-            let initAge = Float(i) / Float(maxParticles)
+            // (every block of `referenceCount` motes covers the whole lifecycle, exactly like the PS3 960-mote pool)
+            let initAge = Float(i % Self.referenceCount) / Float(Self.referenceCount)
             p.age = initAge
             let warmupSec = initAge / max(p.ageRate, 0.05)
             p.pos = p.pos + p.vel * min(warmupSec * 0.38, 1.8)
@@ -83,14 +118,17 @@ public final class XMBParticleSystem {
 
     private func makeSpawnedParticle(
         params: XMBResolvedParams,
-        splineVertices: [XMBSplineSimulator.PackedWaveVertex]?
+        tuning t: SparkleTuning,
+        splineVertices: [XMBSplineSimulator.PackedWaveVertex]?,
+        spawnCount: Int
     ) -> ParticleState {
         var spawnPos: SIMD3<Float>
         var surfaceNormal = SIMD3<Float>(0.0, 1.0, 0.25)
 
-        if let verts = splineVertices, !verts.isEmpty {
-            // Bias slightly toward visible inner/crest regions of the silk ribbon (`u` in `[0.12..0.88]`)
-            let idx = Int(nextFloat01() * Float(verts.count - 1))
+        let usableCount = min(spawnCount, splineVertices?.count ?? 0)
+        if let verts = splineVertices, usableCount > 0 {
+            // Spawn only on the drawn layers (`waveShape.layers`: sheets are stored contiguously)
+            let idx = Int(nextFloat01() * Float(usableCount - 1))
             let v = verts[idx]
             let rawN = SIMD3<Float>(v.nx, v.ny, v.nz)
             let nLen = simd_length(rawN)
@@ -98,10 +136,11 @@ public final class XMBParticleSystem {
                 surfaceNormal = rawN / nLen
             }
             // Spawn tightly hugging the silk surface (`±0.08` Y, `±0.14` X) so sparkles visibly emerge FROM the wave folds (`eLHweLgZkL0`)!
+            // (`particleMotion.spread` scales the shell around the cloth)
             spawnPos = SIMD3<Float>(
-                v.vx + nextSignedFloat() * 0.14,
-                v.vy + nextSignedFloat() * 0.075,
-                v.nw + nextSignedFloat() * 0.34
+                v.vx + nextSignedFloat() * 0.14 * t.spread,
+                v.vy + nextSignedFloat() * 0.075 * t.spread,
+                v.nw + nextSignedFloat() * 0.34 * t.spread
             )
         } else {
             spawnPos = SIMD3<Float>(
@@ -113,7 +152,7 @@ public final class XMBParticleSystem {
 
         // Exact `PARTICLES.mnu` cone emission (`emit cone angle = 51.8695°`, `emit neg prob = 0.173899`, `emit vel zscale = 0`):
         // Most motes drift gently outward & rightward along the silk wave, while ~17.4% (`emit neg prob`) shed downward/inward!
-        let orientSign: Float = (nextFloat01() < 0.1739) ? -1.0 : 1.0
+        let orientSign: Float = (nextFloat01() < t.fallingShare) ? -1.0 : 1.0
         var emitAxis = surfaceNormal * orientSign
         if emitAxis.y < -0.35 && orientSign > 0 {
             emitAxis.y = -emitAxis.y * 0.65
@@ -121,7 +160,7 @@ public final class XMBParticleSystem {
         emitAxis = simd_normalize(emitAxis + SIMD3<Float>(0.42, 0.16, 0.08))
 
         let theta = nextFloat01() * (.pi * 2.0)
-        let coneRad = (params.emitConeAngle * (.pi / 180.0)) * sqrtf(nextFloat01())
+        let coneRad = (params.emitConeAngle * t.cone * (.pi / 180.0)) * sqrtf(nextFloat01())
         let sinCone = sinf(coneRad)
         let cosCone = cosf(coneRad)
 
@@ -134,7 +173,7 @@ public final class XMBParticleSystem {
 
         // Calibrated to 60fps world units (`PARTICLES.mnu`: `emit vel min = 0.15064`, `var = 0.282567`, `mul = 0.19`)
         let rawSpeed = (params.emitVelMin + nextFloat01() * params.emitVelVar) * max(params.emitVelMul, 0.16)
-        let speed = rawSpeed * 14.5
+        let speed = rawSpeed * 14.5 * t.emitSpeed
         // `emit vel zscale = 0` in `PARTICLES.mnu` keeps Z-spread gentle so motes stay near the wave's focal plane (`near focus = 6.12`)!
         let vel = SIMD3<Float>(coneDir.x * speed + 0.18, coneDir.y * speed * 0.82, coneDir.z * speed * 0.36)
 
@@ -145,18 +184,18 @@ public final class XMBParticleSystem {
         ))
         let quat = simd_quatf(angle: nextFloat01() * (.pi * 2.0), axis: spinAxis)
         // `spin time scale = 2.74` -> lively 3D mirror-flake rotation that produces crisp glints as facets catch the spotlight!
-        let angVel = spinAxis * ((0.85 + nextFloat01() * 1.95) * params.spinTimeScale * 0.92)
+        let angVel = spinAxis * ((0.85 + nextFloat01() * 1.95) * params.spinTimeScale * 0.92 * t.spin)
 
         // Exact `PARTICLES.mnu` lifetime (`aging speed = 0.00285223` per 60Hz frame -> `0.1711 / sec` -> ~5.8s average life,
         // `aging variance = 0.493003` -> ~3.8s to ~9.5s range)!
         let baseAgingPerSec = max(params.agingSpeed, 0.0014) * 60.0
         let variance = max(0.38, 1.0 + nextSignedFloat() * params.agingVariance)
-        let ageRate = baseAgingPerSec * variance
+        let ageRate = (baseAgingPerSec * variance) / max(t.lifetime, 0.05)
 
         // Authentic PS3 sparkle distribution (`eLHweLgZkL0`):
         // ~82% ultra-fine crisp pinpoint diamond glints (`0.26..0.52`), ~18% soft foreground/background micro-bokeh (`0.55..0.96`)
         let r = nextFloat01()
-        let sizeScale = 0.26 + powf(r, 2.85) * 0.70
+        let sizeScale = 0.26 + powf(r, 2.85 / max(t.bigShare, 0.05)) * 0.70
 
         return ParticleState(
             pos: spawnPos,
@@ -174,36 +213,72 @@ public final class XMBParticleSystem {
 
     public func step(
         dt rawDt: Float,
-        time: Float,
         params: XMBResolvedParams,
-        densityMultiplier: Float,
-        splineVertices: [XMBSplineSimulator.PackedWaveVertex]
+        tuning t: SparkleTuning,
+        splineVertices: [XMBSplineSimulator.PackedWaveVertex],
+        spawnVertexCount: Int
     ) {
-        let dt = min(max(rawDt, 0.001), 0.05)
-        let activeCount = max(0, min(maxParticles, Int(Float(maxParticles) * simd_clamp(densityMultiplier, 0.0, 1.5))))
+        // Paused (`dt == 0`): freeze every mote in place (no aging, drift or twinkle)
+        let dt: Float = rawDt > 0.0 ? min(max(rawDt, 0.001), 0.05) : 0.0
+        let densityCount = Int(Float(Self.referenceCount) * simd_clamp(t.density, 0.0, 2.0))
+        let liveCount = max(0, min(maxParticles, densityCount))
+        let spawnCount = min(spawnVertexCount, splineVertices.count)
+
+        // Motes that just became active (density raised) are respawned on the live wave with a short staggered
+        // delay (negative age = invisible), so extra sparkles are born naturally instead of popping in mid-air.
+        if liveCount > previousActiveCount {
+            for i in previousActiveCount..<liveCount {
+                var fresh = makeSpawnedParticle(params: params, tuning: t, splineVertices: splineVertices, spawnCount: spawnCount)
+                fresh.age = -nextFloat01() * 0.35
+                states[i] = fresh
+            }
+        }
+        previousActiveCount = liveCount
+        activeCount = liveCount
 
         // Exact 60Hz frame-rate-independent PS3 drag (`friction = 0.030551` per frame in `PARTICLES.mnu`)
-        let frameDrag = min(max(params.friction, 0.010), 0.12)
+        let baseDrag = min(max(params.friction, 0.010), 0.12)
+        let frameDrag = simd_clamp(baseDrag * t.drag, 0.0, 0.45)
         let damping = powf(1.0 - frameDrag, dt * 60.0)
 
         // Exact `particles.elf` `[0x070a4..0x07128]` 3-frequency harmonic Brownian drift + gentle PS3 wave current
-        let brownianAmp = params.brownianScale * 1.55
-        let gravityVec = SIMD3<Float>(0.0, params.gravity * 1650.0, 0.0) // `-6.8e-5 * 1650 ≈ -0.112` gentle downward settle
-        let currentVec = SIMD3<Float>(params.windDir.x * 0.42, 0.025, params.windDir.z * 0.14)
+        let brownianAmp = params.brownianScale * 1.55 * t.brownian
+        let gravityVec = SIMD3<Float>(0.0, params.gravity * 1650.0 * t.gravity, 0.0) // `-6.8e-5 * 1650 ≈ -0.112` gentle downward settle
+        let currentVec = SIMD3<Float>(params.windDir.x * 0.42 * t.current, 0.025, params.windDir.z * 0.14 * t.current)
+
+        // Own twinkle clock (`particles.twinkleSpeed`), so changing the speed never jumps the flicker phase
+        twinkleClock += (rawDt > 0.0 ? rawDt : 0.0) * t.twinkleSpeed
+        if twinkleClock > 20_000.0 {
+            // Keep float precision without a visible phase jump: `10000π · 3.4 = 17000 · 2π`
+            twinkleClock -= 10_000.0 * Float.pi
+        }
+        let twinkleTime = twinkleClock
+        let twinkleDepth = t.twinkleDepth
 
         let twoPi: Float = 6.2831853
 
         for i in 0..<maxParticles {
-            if i >= activeCount {
+            if i >= liveCount {
                 gpuInstances[i].alpha = 0.0
                 continue
             }
 
             var s = states[i]
+            if s.age < 0.0 {
+                // Staggered birth of a freshly activated mote
+                s.age += s.ageRate * dt
+                if s.age >= 0.0 {
+                    s = makeSpawnedParticle(params: params, tuning: t, splineVertices: splineVertices, spawnCount: spawnCount)
+                }
+                states[i] = s
+                gpuInstances[i].alpha = 0.0
+                continue
+            }
+
             s.age += s.ageRate * dt
 
             if s.age >= 1.0 {
-                s = makeSpawnedParticle(params: params, splineVertices: splineVertices)
+                s = makeSpawnedParticle(params: params, tuning: t, splineVertices: splineVertices, spawnCount: spawnCount)
             }
 
             // Advance per-particle harmonic phase (`particles.elf 0x070a4..0x070e4`: multipliers `0.37`, `0.17`, `0.31` * `2π`)
@@ -234,9 +309,15 @@ public final class XMBParticleSystem {
             let lifeAlpha = birthRamp * tailFade
 
             // Crisp specular glint scintillation (`eLHweLgZkL0` — subtle breathing + sharp periodic diamond flash!)
-            let glintWave = 0.5 + 0.5 * sinf(time * 3.4 + s.seed * 6.2831853)
+            let glintWave = 0.5 + 0.5 * sinf(twinkleTime * 3.4 + s.seed * 6.2831853)
             let glintFlash = powf(glintWave, 6.0)
-            let twinkle = 0.62 + 0.88 * glintFlash
+            let ps3Twinkle = 0.62 + 0.88 * glintFlash
+            let twinkle: Float
+            if twinkleDepth == 1.0 {
+                twinkle = ps3Twinkle
+            } else {
+                twinkle = max(Self.meanTwinkle + (ps3Twinkle - Self.meanTwinkle) * twinkleDepth, 0.0)
+            }
 
             states[i] = s
             gpuInstances[i] = PackedParticleInstance(

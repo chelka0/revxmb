@@ -20,6 +20,7 @@ private struct MetalBackgroundUniforms {
     var colourShader: Int32
     var exposure: Float
     var whiteSqrRcp: Float
+    var tune: SIMD4<Float> // configurator: x = background brightness, y = background saturation (1.0 = PS3)
 }
 
 private struct MetalWaveUniforms {
@@ -33,6 +34,19 @@ private struct MetalWaveUniforms {
     var falloff: Float
     var lineShader: Int32
     var radianceGain: Float
+    var material: SIMD4<Float>  // configurator: x = boundary brightness, y = boundary width, z = depth falloff, w = gloss
+    var material2: SIMD4<Float> // configurator: x = gloss sharpness, y = satin sheen, z = body fill, w = selvedge
+    var material3: SIMD4<Float> // configurator: x = silk thread contrast, y = silhouette softness, zw = reserved
+}
+
+/// Matches `WaveTintUniforms` in `XMBShaders.msl` (80 bytes): configurator controls of the wave composite
+/// (edge AA, blur veil, halo, background-adaptive tint) — shared with `particle_fragment` for "follow waves" sparkles.
+private struct MetalWaveTintUniforms {
+    var edge: SIMD4<Float>        // x = AA radius, y = AA strength, z = blur veil amount, w = halo gain
+    var tint: SIMD4<Float>        // x = halo radius, y = tint saturation, z = hue shift (turns), w = overlap compression
+    var customColor: SIMD4<Float> // rgb = custom wave color, w = custom color strength (0 = adaptive PS3 tint)
+    var blackBody: SIMD4<Float>   // rgb = wave body tint on a pitch-black background
+    var blackSpec: SIMD4<Float>   // rgb = wave clearcoat tint on a pitch-black background
 }
 
 private struct MetalParticleUniforms {
@@ -45,6 +59,9 @@ private struct MetalParticleUniforms {
     var focusFar: SIMD4<Float>
     var shadeParams: SIMD4<Float>
     var extraParams: SIMD4<Float>
+    var look: SIMD4<Float>      // configurator: x = glint strength, y = glint sharpness, z = point softness, w = bokeh
+    var tintColor: SIMD4<Float> // configurator: rgb = custom sparkle color, w = color strength
+    var look2: SIMD4<Float>     // configurator: x = iridescence, y = HDR glow, z = color mode (0 silver, 1 waves, 2 custom), w = 0
 }
 
 private struct MetalPostUniforms {
@@ -58,12 +75,16 @@ private struct MetalPostUniforms {
     var time: Float
     var glareEnabled: Int32
     var waveGlow: SIMD2<Float> // x = soft knee, y = gain of the wave-focused silk bloom (glare extract only)
+    var extra: SIMD4<Float>    // x = final `LinesEdge.fpo` smoothing multiplier (tonemap pass), yzw = reserved
 }
 
-/// Matches `BlurKernelUniforms` in `XMBShaders.msl` (144 bytes): ripple-free chromatic Gaussian glare kernel.
+/// Matches `BlurKernelUniforms` in `XMBShaders.msl` (272 bytes): ripple-free chromatic Gaussian glare kernel.
+/// `centerWeight.w` = number of active shared tap pairs (8 for the PS3 look, up to 16 for a wider configurator glow).
 private struct MetalBlurKernel {
     var centerWeight: SIMD4<Float>
     var tapWeights: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+                     SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+                     SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
                      SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
 }
 
@@ -261,7 +282,8 @@ public final class XMBSharedGPUCore {
         // Initialize Spline & Particle simulators + triple-buffered dynamic Metal buffers
         // Ultra-dense longitudinal & cross-ribbon tessellation (`512 × 208` per layer) makes silhouette arcs liquid-smooth!
         self.splineSim = XMBSplineSimulator(numU: 512, numV: 208)
-        self.particleSim = XMBParticleSystem(maxParticles: 960)
+        // Pool of 2 × 960 motes: `particles.density = 100%` keeps the exact PS3 count, up to 200% in the configurator
+        self.particleSim = XMBParticleSystem(maxParticles: XMBParticleSystem.referenceCount * 2)
 
         let idxBytes = splineSim.indices.count * MemoryLayout<UInt32>.stride
         self.indexBuffer = dev.makeBuffer(bytes: splineSim.indices, length: idxBytes, options: .storageModeShared)!
@@ -352,7 +374,9 @@ public final class XMBSharedGPUCore {
         }
         lastSimTimestamp = now
 
-        let speedMul = Float(settings.waveSpeedMultiplier)
+        // Configurator look (PS3 reference while the A/B comparison is held)
+        let tune = settings.effectiveTuning
+        let speedMul = Float(tune.waveSpeed)
         let simDt = settings.isPaused ? 0.0 : (rawDt * speedMul)
         if !settings.isPaused {
             accumulatedTime += simDt
@@ -363,37 +387,80 @@ public final class XMBSharedGPUCore {
         self.currentResolvedParams = resolved
 
         currentFrameSlot = (currentFrameSlot + 1) % maxFramesInFlight
-        let ffdOverride: Int? = settings.overrideFFDShader ? settings.ffdShaderMode : nil
+        let ffdOverride: Int? = tune.ffdMode >= 0 ? min(tune.ffdMode, 3) : nil
 
         splineSim.update(
             time: accumulatedTime,
             dt: simDt,
             aspect: aspect,
             params: resolved,
-            ffdModeOverride: ffdOverride
+            ffdModeOverride: ffdOverride,
+            shape: Self.makeWaveShape(tune)
         )
         let vBuf = vertexBuffers[currentFrameSlot]
+        let liveVertexBytes = splineSim.activeVertexCount * MemoryLayout<XMBSplineSimulator.PackedWaveVertex>.stride
         splineSim.vertices.withUnsafeBytes { rawPtr in
             if let base = rawPtr.baseAddress {
-                memcpy(vBuf.contents(), base, rawPtr.count)
+                memcpy(vBuf.contents(), base, min(liveVertexBytes, rawPtr.count, vBuf.length))
             }
         }
 
-        if settings.showParticles {
+        if tune.particlesEnabled {
+            // Sparkles run on their own clock (`particleMotion.timeScale`) so wave tempo and glint tempo are independent.
+            let particleDt: Float = settings.isPaused ? 0.0 : rawDt * Float(tune.particleTimeScale)
             particleSim.step(
-                dt: settings.isPaused ? 0.0 : rawDt * max(speedMul, 0.25),
-                time: accumulatedTime,
+                dt: particleDt,
                 params: resolved,
-                densityMultiplier: Float(settings.particleDensity),
-                splineVertices: splineSim.vertices
+                tuning: Self.makeSparkleTuning(tune),
+                splineVertices: splineSim.vertices,
+                spawnVertexCount: splineSim.activeVertexCount
             )
             let pBuf = particleBuffers[currentFrameSlot]
+            let liveParticleBytes = particleSim.activeCount * MemoryLayout<XMBParticleSystem.PackedParticleInstance>.stride
             particleSim.gpuInstances.withUnsafeBytes { rawPtr in
-                if let base = rawPtr.baseAddress {
-                    memcpy(pBuf.contents(), base, rawPtr.count)
+                if let base = rawPtr.baseAddress, liveParticleBytes > 0 {
+                    memcpy(pBuf.contents(), base, min(liveParticleBytes, rawPtr.count, pBuf.length))
                 }
             }
         }
+    }
+
+    // MARK: - Configurator -> Simulation Parameters
+
+    private static func makeWaveShape(_ tune: XMBTuning) -> XMBSplineSimulator.WaveShapeTuning {
+        var shape = XMBSplineSimulator.WaveShapeTuning()
+        shape.inertia = Float(tune.clothInertia)
+        shape.turbulence = Float(tune.turbulence)
+        shape.amplitude = Float(tune.amplitude)
+        shape.foldDepth = Float(tune.foldDepth)
+        shape.ribbonWidth = Float(tune.ribbonWidth)
+        shape.layerSpread = Float(tune.layerSpread)
+        shape.layerGains = SIMD3<Float>(Float(tune.layer1Gain), Float(tune.layer2Gain), Float(tune.layer3Gain))
+        shape.activeSheets = tune.layerCount
+        shape.offset = SIMD2<Float>(Float(tune.offsetX), Float(tune.offsetY))
+        shape.zoom = Float(tune.zoom)
+        shape.rollDegrees = Float(tune.roll)
+        shape.pitchDegrees = Float(tune.pitch)
+        return shape
+    }
+
+    private static func makeSparkleTuning(_ tune: XMBTuning) -> XMBParticleSystem.SparkleTuning {
+        var sparkle = XMBParticleSystem.SparkleTuning()
+        sparkle.density = Float(tune.particleDensity)
+        sparkle.lifetime = Float(tune.particleLifetime)
+        sparkle.spin = Float(tune.spinSpeed)
+        sparkle.emitSpeed = Float(tune.emitSpeed)
+        sparkle.cone = Float(tune.emitCone)
+        sparkle.spread = Float(tune.spawnSpread)
+        sparkle.fallingShare = Float(tune.fallingShare)
+        sparkle.brownian = Float(tune.brownian)
+        sparkle.current = Float(tune.flowCurrent)
+        sparkle.gravity = Float(tune.gravity)
+        sparkle.drag = Float(tune.airDrag)
+        sparkle.twinkleSpeed = Float(tune.twinkleSpeed)
+        sparkle.twinkleDepth = Float(tune.twinkleDepth)
+        sparkle.bigShare = Float(tune.bigParticleShare)
+        return sparkle
     }
 
     // MARK: - Time-of-Day & Preset Resolution (authentic PS3 smooth transitions)
@@ -604,7 +671,9 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
 
         let params = core.currentResolvedParams
         let slot = core.currentFrameSlot
-        let brightnessMul = Float(settings.brightnessMultiplier)
+        // Configurator look (the PS3 reference while the A/B comparison is held)
+        let tune = settings.effectiveTuning
+        let brightnessMul = Float(tune.exposure)
 
         // Resolve month & day/night blend
         let (m1, m2, mBlend, dayMin, ndBlend) = core.resolveTimeAndMonth(settings: settings)
@@ -631,29 +700,40 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             nightBrightness: params.nightWhitBias,
             colourShader: Int32(params.colourShader),
             exposure: params.exposure * brightnessMul,
-            whiteSqrRcp: 1.0 / max(params.whiteLevel * params.whiteLevel, 0.05)
+            whiteSqrRcp: 1.0 / max(params.whiteLevel * params.whiteLevel, 0.05),
+            tune: SIMD4<Float>(Float(tune.backgroundBrightness), Float(tune.backgroundSaturation), 0.0, 0.0)
         )
 
         // Camera & Projection matrices (matching PS3 `BACKGROUND.mnu FOVY` for particles;
         // `spline.elf` pre-transforms `oldpos` into clip space directly for `lines1.vpo`)
         let fovyRad = simd_clamp(params.fovyDegrees, 45.0, 120.0) * (.pi / 180.0)
         let effectiveAspect = max(aspect, 16.0 / 9.0)
-        let projMatrix = Self.makePerspectiveMatrix(fovyRadians: fovyRad, aspect: effectiveAspect, nearZ: 0.1, farZ: 100.0)
+        var projMatrix = Self.makePerspectiveMatrix(fovyRadians: fovyRad, aspect: effectiveAspect, nearZ: 0.1, farZ: 100.0)
+        // `waveShape.zoom` = focal-length zoom about the screen center (same factor as `XMBSplineSimulator`)
+        let zoom = max(Float(tune.zoom), 0.1)
+        if zoom != 1.0 {
+            projMatrix.columns.0.x *= zoom
+            projMatrix.columns.1.y *= zoom
+        }
         let viewMatrix = matrix_identity_float4x4
         let viewProj = projMatrix * viewMatrix
 
         var waveUniforms = MetalWaveUniforms(
             hgradLeft: SIMD4<Float>(params.bgColor3, 1.0),
             hgradRight: SIMD4<Float>(params.bgColor4, 1.0),
-            spacing: params.spacing,
+            spacing: params.spacing * Float(tune.threadDensity),
             thinness: params.thinness,
             brightness: params.brightness * brightnessMul,
             mipmapBias: params.mipmapBias,
-            fresnel: params.fresnel * brightnessMul,
+            fresnel: params.fresnel * brightnessMul * Float(tune.rimGlow),
             falloff: params.falloff,
             lineShader: Int32(params.lineShader),
-            radianceGain: 1.05
+            radianceGain: 1.05 * Float(tune.waveIntensity),
+            material: Self.makeWaveMaterial(tune),
+            material2: Self.makeWaveMaterial2(tune),
+            material3: Self.makeWaveMaterial3(tune)
         )
+        var tintUniforms = Self.makeWaveTint(tune)
 
         // ====================================================================
         // PASS 1A: Render 3 Interwoven Silk/Glass Wave Layers into Isolated 4x MSAA
@@ -684,7 +764,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             wEnc.setFragmentSamplerState(core.linearClampSampler, index: 1)
             wEnc.drawIndexedPrimitives(
                 type: .triangle,
-                indexCount: core.splineSim.indices.count,
+                indexCount: core.splineSim.activeIndexCount,
                 indexType: .uint32,
                 indexBuffer: core.indexBuffer,
                 indexBufferOffset: 0
@@ -733,14 +813,16 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             // 1. Background-Adaptive Tinted & Soft-Blurred Multi-Layer Wave Composite
             enc.setRenderPipelineState(core.waveCompositePipeline)
             enc.setVertexBytes(&bgUniforms, length: MemoryLayout<MetalBackgroundUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&tintUniforms, length: MemoryLayout<MetalWaveTintUniforms>.stride, index: 0)
             enc.setFragmentTexture(waveTex, index: 0)
             enc.setFragmentTexture(bgTex, index: 1)
             enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             // 2. Fine Iridescent Sparkle Particles
-            if settings.showParticles && params.particleGlobalAlpha > 0.01 {
-                let pSizeMul = Float(settings.particleSizeMultiplier)
+            let liveParticles = core.particleSim.activeCount
+            if tune.particlesEnabled && params.particleGlobalAlpha > 0.01 && liveParticles > 0 {
+                let pSizeMul = Float(tune.particleSize)
                 var ptUniforms = MetalParticleUniforms(
                     viewMatrix: viewMatrix,
                     viewProjMatrix: viewProj,
@@ -750,7 +832,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                         params.sizeNear * pSizeMul,
                         params.sizeMiddle * pSizeMul,
                         params.sizeFar * pSizeMul,
-                        params.particleGlobalAlpha * brightnessMul
+                        params.particleGlobalAlpha * brightnessMul * Float(tune.particleBrightness)
                     ),
                     focusNear: SIMD4<Float>(
                         params.nearFocus,
@@ -775,21 +857,26 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                         params.particleFresnel,
                         params.particleGlare,
                         aspect
-                    )
+                    ),
+                    look: Self.makeParticleLook(tune),
+                    tintColor: Self.makeParticleTint(tune),
+                    look2: Self.makeParticleLook2(tune)
                 )
 
                 enc.setRenderPipelineState(core.particlePipeline)
                 enc.setVertexBuffer(core.particleBuffers[slot], offset: 0, index: 0)
                 enc.setVertexBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 1)
                 enc.setFragmentBytes(&ptUniforms, length: MemoryLayout<MetalParticleUniforms>.stride, index: 0)
+                enc.setFragmentBytes(&tintUniforms, length: MemoryLayout<MetalWaveTintUniforms>.stride, index: 1)
                 enc.setFragmentTexture(core.iridescentTex, index: 0)
                 enc.setFragmentTexture(core.pointTex, index: 1)
+                enc.setFragmentTexture(bgTex, index: 2)
                 enc.setFragmentSamplerState(core.linearClampSampler, index: 0)
                 enc.drawPrimitives(
                     type: .triangleStrip,
                     vertexStart: 0,
                     vertexCount: 4,
-                    instanceCount: core.particleSim.maxParticles
+                    instanceCount: liveParticles
                 )
             }
 
@@ -799,7 +886,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
         // ====================================================================
         // PASS 2: Chromatic HDR Glare Extract & Separable Gaussian Blur
         // ====================================================================
-        let bloomEnabled = settings.enableHDRGlare && params.glareEnabled
+        let bloomEnabled = tune.hdrGlare && params.glareEnabled
         let whiteSqrRcp = 1.0 / max(params.whiteLevel * params.whiteLevel, 0.05)
 
         if bloomEnabled {
@@ -816,16 +903,21 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
                 exposure: min(params.exposure * brightnessMul, 2.2),
                 whiteSqrRcp: whiteSqrRcp,
                 glareLevel: min(params.glareLevel, 2.5),
-                glareThresh: min(params.glareThresh * 0.80, 0.58),
+                glareThresh: min(params.glareThresh * 0.80, 0.58) * Float(tune.glareThreshold),
                 gaussianRad: SIMD4<Float>(params.gaussianRad, 1.5 / 255.0),
                 time: core.accumulatedTime,
                 glareEnabled: 1,
-                waveGlow: SIMD2<Float>(0.035, 0.55)
+                waveGlow: SIMD2<Float>(Float(tune.waveBloomKnee), 0.55 * Float(tune.waveBloom)),
+                extra: SIMD4<Float>(1.0, 0.0, 0.0, 0.0)
             )
 
             // Ripple-free chromatic Gaussian (`sigma = 3.5 × GAUSSIAN RAD R/G/B` half-res texels, ~15% wider and
             // much smoother than the former sparse 9-tap kernel at `rad * 1.14`)
-            var glareKernel = Self.makeChromaticGlareKernel(radii: params.gaussianRad)
+            var glareKernel = Self.makeChromaticGlareKernel(
+                radii: params.gaussianRad,
+                radiusScale: Float(tune.bloomRadius),
+                chromaticSpread: Float(tune.chromaticSpread)
+            )
 
             let pExtract = MTLRenderPassDescriptor()
             pExtract.colorAttachments[0].texture = pingTex
@@ -885,12 +977,13 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             blurDir: .zero,
             exposure: min(params.exposure * brightnessMul, 2.2),
             whiteSqrRcp: whiteSqrRcp,
-            glareLevel: min(params.glareLevel, 2.2) * 0.76,
+            glareLevel: min(params.glareLevel, 2.2) * 0.76 * Float(tune.glareLevel),
             glareThresh: params.glareThresh * 0.80,
-            gaussianRad: SIMD4<Float>(params.gaussianRad, 1.5 / 255.0),
+            gaussianRad: SIMD4<Float>(params.gaussianRad, (1.5 / 255.0) * Float(tune.dither)),
             time: core.accumulatedTime,
             glareEnabled: bloomEnabled ? 1 : 0,
-            waveGlow: .zero
+            waveGlow: .zero,
+            extra: SIMD4<Float>(Float(tune.finalSmoothing), 0.0, 0.0, 0.0)
         )
 
         if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: finalPassDesc) {
@@ -913,16 +1006,34 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
     // MARK: - Chromatic HDR Glare Kernel
 
     /// Builds the ripple-free chromatic Gaussian used by `gaussian_blur_fragment`.
-    /// Discrete per-channel Gaussian over texels `0...16` (`sigma = 3.5 × HDR.mnu GAUSSIAN RAD R/G/B`, clamped to
-    /// `0.75...6.2` half-res texels so the 17-tap support always covers ≥ 2.5 sigma); texel pairs `(2k+1, 2k+2)` share
+    /// Discrete per-channel Gaussian (`sigma = 3.5 × HDR.mnu GAUSSIAN RAD R/G/B`, clamped to `0.75...6.2` half-res
+    /// texels for the PS3 look so the 17-tap support always covers ≥ 2.5 sigma); texel pairs `(2k+1, 2k+2)` share
     /// one bilinear tap at `±(2k + 1.5)` texels, so the weight of each tap is the sum of both texel weights.
-    private static func makeChromaticGlareKernel(radii: SIMD3<Float>) -> MetalBlurKernel {
-        let tapPairs: Int = 8
+    /// Configurator: `glow.radius` scales the radii (the cap grows with it and the kernel switches to 16 tap pairs =
+    /// 33 texels once any sigma exceeds 6.2), `glow.chroma` scales the R/G/B radius differences around their mean.
+    private static func makeChromaticGlareKernel(
+        radii: SIMD3<Float>,
+        radiusScale: Float,
+        chromaticSpread: Float
+    ) -> MetalBlurKernel {
+        var spreadRadii: SIMD3<Float> = radii
+        if chromaticSpread != 1.0 {
+            let meanRadius: Float = (radii.x + radii.y + radii.z) / 3.0
+            let meanVec = SIMD3<Float>(repeating: meanRadius)
+            let delta: SIMD3<Float> = radii - meanVec
+            let scaledDelta: SIMD3<Float> = delta * chromaticSpread
+            spreadRadii = meanVec + scaledDelta
+        }
+        let scale: Float = max(radiusScale, 0.05)
+        let tunedRadii: SIMD3<Float> = spreadRadii * scale
 
         // Short, explicitly typed SIMD steps (keeps the Swift type-checker fast, see AGENTS.md §4.1)
-        let scaledRadii: SIMD3<Float> = radii * Float(3.5)
+        let sigmaCap: Float = 6.2 * max(scale, 1.0)
+        let scaledRadii: SIMD3<Float> = tunedRadii * Float(3.5)
         let sigmaLow: SIMD3<Float> = pointwiseMax(scaledRadii, SIMD3<Float>(repeating: 0.75))
-        let sigma: SIMD3<Float> = pointwiseMin(sigmaLow, SIMD3<Float>(repeating: 6.2))
+        let sigma: SIMD3<Float> = pointwiseMin(sigmaLow, SIMD3<Float>(repeating: sigmaCap))
+        let maxSigma: Float = max(sigma.x, max(sigma.y, sigma.z))
+        let tapPairs: Int = maxSigma > 6.2 ? 16 : 8
         let sigmaSq: SIMD3<Float> = sigma * sigma
         let twoSigmaSq: SIMD3<Float> = sigmaSq * Float(2.0)
         let invTwoSigmaSq: SIMD3<Float> = SIMD3<Float>(repeating: 1.0) / twoSigmaSq
@@ -948,15 +1059,92 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
 
         let finalNorm: SIMD3<Float> = norm
         func tap(_ k: Int) -> SIMD4<Float> {
+            guard k < tapPairs else { return SIMD4<Float>(repeating: 0.0) }
             let normalized: SIMD3<Float> = pairWeights[k] / finalNorm
             return SIMD4<Float>(normalized, 0.0)
         }
 
         let centerNormalized: SIMD3<Float> = center / finalNorm
         return MetalBlurKernel(
-            centerWeight: SIMD4<Float>(centerNormalized, 0.0),
-            tapWeights: (tap(0), tap(1), tap(2), tap(3), tap(4), tap(5), tap(6), tap(7))
+            centerWeight: SIMD4<Float>(centerNormalized, Float(tapPairs)),
+            tapWeights: (
+                tap(0), tap(1), tap(2), tap(3), tap(4), tap(5), tap(6), tap(7),
+                tap(8), tap(9), tap(10), tap(11), tap(12), tap(13), tap(14), tap(15)
+            )
         )
+    }
+
+    // MARK: - Configurator -> Shader Uniforms (all defaults are exact identities of the PS3 look)
+
+    /// `WaveUniforms.material`: x = boundary brightness, y = boundary width, z = depth falloff, w = gloss.
+    private static func makeWaveMaterial(_ t: XMBTuning) -> SIMD4<Float> {
+        SIMD4<Float>(Float(t.boundaryBrightness), Float(t.boundaryWidth), Float(t.depthFalloff), Float(t.gloss))
+    }
+
+    /// `WaveUniforms.material2`: x = gloss sharpness, y = satin sheen, z = body fill, w = selvedge.
+    private static func makeWaveMaterial2(_ t: XMBTuning) -> SIMD4<Float> {
+        SIMD4<Float>(Float(t.glossSharpness), Float(t.satinSheen), Float(t.bodyFill), Float(t.selvedge))
+    }
+
+    /// `WaveUniforms.material3`: x = silk thread contrast, y = silhouette softness.
+    private static func makeWaveMaterial3(_ t: XMBTuning) -> SIMD4<Float> {
+        SIMD4<Float>(Float(t.silkThreads), Float(t.edgeSoftness), 0.0, 0.0)
+    }
+
+    private static func makeWaveTint(_ t: XMBTuning) -> MetalWaveTintUniforms {
+        let edge = SIMD4<Float>(Float(t.edgeAARadius), Float(t.edgeAAStrength), Float(t.waveBlur), Float(t.waveHalo))
+        let hueTurns: Float = Float(t.hueShift / 360.0)
+        let tint = SIMD4<Float>(Float(t.waveHaloRadius), Float(t.tintSaturation), hueTurns, Float(t.overlapCompression))
+        let customStrength: Float = t.waveColorMode == 1 ? Float(t.waveColorStrength) : 0.0
+        let customColor = SIMD4<Float>(t.waveColor.clamped.simdValue, customStrength)
+
+        // Pitch-black background tint: the PS3 steel-blue pair stays bit-exact at the default color; a custom color
+        // gets a lighter, pearlescent clearcoat derived from it.
+        let blackBody: SIMD3<Float> = t.blackBgTint.clamped.simdValue
+        let blackSpec: SIMD3<Float>
+        if t.blackBgTint == XMBTuning.defaults.blackBgTint {
+            blackSpec = SIMD3<Float>(0.87, 0.92, 1.0)
+        } else {
+            let white = SIMD3<Float>(repeating: 1.0)
+            let lift: SIMD3<Float> = (white - blackBody) * Float(0.55)
+            blackSpec = blackBody + lift
+        }
+        return MetalWaveTintUniforms(
+            edge: edge,
+            tint: tint,
+            customColor: customColor,
+            blackBody: SIMD4<Float>(blackBody, 0.0),
+            blackSpec: SIMD4<Float>(blackSpec, 0.0)
+        )
+    }
+
+    /// `ParticleUniforms.look`: x = glint strength, y = glint sharpness, z = point softness, w = bokeh.
+    private static func makeParticleLook(_ t: XMBTuning) -> SIMD4<Float> {
+        SIMD4<Float>(Float(t.glintStrength), Float(t.glintSharpness), Float(t.pointSoftness), Float(t.bokehAmount))
+    }
+
+    /// `ParticleUniforms.tintColor`: rgb = custom sparkle color, w = color strength (used by color modes 1 & 2).
+    private static func makeParticleTint(_ t: XMBTuning) -> SIMD4<Float> {
+        SIMD4<Float>(t.particleColor.clamped.simdValue, Float(t.particleColorStrength))
+    }
+
+    /// `ParticleUniforms.look2`: x = iridescence, y = HDR glow, z = color mode (0 silver, 1 waves, 2 custom).
+    private static func makeParticleLook2(_ t: XMBTuning) -> SIMD4<Float> {
+        SIMD4<Float>(Float(t.iridescence), Float(t.particleGlow), Float(t.particleColorMode), 0.0)
+    }
+
+    /// Swift-side uniform strides (verified by `OSXMB --selftest`; the MSL side is pinned by `static_assert`s).
+    public static var uniformLayoutReport: [(name: String, stride: Int, expected: Int)] {
+        [
+            ("BackgroundUniforms", MemoryLayout<MetalBackgroundUniforms>.stride, 128),
+            ("WaveUniforms", MemoryLayout<MetalWaveUniforms>.stride, 112),
+            ("WaveTintUniforms", MemoryLayout<MetalWaveTintUniforms>.stride, 80),
+            ("ParticleUniforms", MemoryLayout<MetalParticleUniforms>.stride, 288),
+            ("PostUniforms", MemoryLayout<MetalPostUniforms>.stride, 80),
+            ("BlurKernelUniforms", MemoryLayout<MetalBlurKernel>.stride, 272),
+            ("WaveVertex", MemoryLayout<XMBSplineSimulator.PackedWaveVertex>.stride, 48),
+            ("ParticleInstance", MemoryLayout<XMBParticleSystem.PackedParticleInstance>.stride, 48)
+        ]
     }
 
     // MARK: - Matrix Utilities (Right-Handed Camera Looking Down -Z, Metal NDC Z in [0, 1])
