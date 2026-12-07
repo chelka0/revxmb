@@ -747,6 +747,117 @@ public enum XMBConfigSelfTest {
                 + "drawing nothing and saving nothing; the lock is dropped by the kernel on crash; --selftest skips it."
         }
 
+        // 19. Wave tempo drift (§3.10, user request): every 2–5 min the waves speed up or slow down slightly for 5 s.
+        //     The tempo is the number of fixed 60 Hz steps, so the firmware step itself stays untouched.
+        var waveDriftNote: String?
+        do {
+            typealias Drift = XMBWaveDrift
+            func near(_ a: Float, _ b: Float, _ tolerance: Float = 1e-6) -> Bool {
+                abs(a - b) <= tolerance
+            }
+            // Constants of the request: 2–5 min apart, 5 s long, "slightly" = 5–15 %
+            check(Drift.minGap == 120.0 && Drift.maxGap == 300.0, "drift gap is \(Drift.minGap)…\(Drift.maxGap) s")
+            check(Drift.eventDuration == 5.0 && Drift.rampDuration == 0.8,
+                  "drift event is \(Drift.eventDuration) s with \(Drift.rampDuration) s ramps")
+            check(Drift.minStrength == 0.05 && Drift.maxStrength == 0.15 && Drift.envelopeArea == 4.2,
+                  "drift strength is \(Drift.minStrength)…\(Drift.maxStrength), area \(Drift.envelopeArea)")
+
+            // Envelope: 0 outside, smoothstep 0.5 halfway up and down, 1.0 on the plateau
+            for (elapsed, expected) in [(-0.1, 0.0), (0.0, 0.0), (0.4, 0.5), (0.8, 1.0), (2.5, 1.0),
+                                        (4.2, 1.0), (4.6, 0.5), (5.0, 0.0), (5.1, 0.0)] {
+                let value = Drift.envelope(elapsed: elapsed)
+                check(near(value, Float(expected)), "drift envelope at \(elapsed) s is \(value), expected \(expected)")
+            }
+            check(Drift.factor(direction: 1.0, strength: 0.15, elapsed: 2.5) == 1.15
+                    && Drift.factor(direction: -1.0, strength: 0.15, elapsed: 2.5) == 0.85
+                    && Drift.factor(direction: 1.0, strength: 0.15, elapsed: 6.0) == 1.0
+                    && Drift.factor(direction: 1.0, strength: 9.0, elapsed: 2.5) == 1.15,
+                  "drift factor is wrong at the plateau, outside an event, or with an out-of-range strength")
+
+            // Schedule: 500 events from one seed — gaps, directions, strengths, determinism
+            let seed: UInt64 = 0x584D_4257_4452_4946
+            var schedule = Drift.Schedule(seed: seed)
+            var events: [XMBWaveDriftEvent] = []
+            for _ in 0..<500 {
+                events.append(schedule.nextEvent())
+            }
+            var gaps: [TimeInterval] = [events[0].start]
+            gaps += (1..<events.count).map { events[$0].start - events[$0 - 1].end }
+            let fastest = events.filter { $0.direction > 0 }.count
+            let strengths = Set(events.map { $0.strength })
+            let gapsInRange = gaps.allSatisfy { $0 >= Drift.minGap - 1e-9 && $0 <= Drift.maxGap + 1e-9 }
+            let ordered = (1..<events.count).allSatisfy { events[$0].start > events[$0 - 1].end }
+            let durations = events.allSatisfy { $0.duration == Drift.eventDuration }
+            let shareOK = Double(fastest) / Double(events.count) > 0.4 && Double(fastest) / Double(events.count) < 0.6
+            check(gapsInRange && ordered && durations && events[0].start >= Drift.minGap,
+                  "drift schedule: gaps \(gaps.min() ?? -1)…\(gaps.max() ?? -1) s, ordered \(ordered), "
+                    + "durations \(durations), first event at \(events[0].start) s")
+            check(shareOK && strengths.count > 100
+                    && (events.map { $0.strength }.min() ?? 0) >= Drift.minStrength
+                    && (events.map { $0.strength }.max() ?? 1) <= Drift.maxStrength,
+                  "drift schedule: faster \(fastest) / slower \(events.count - fastest), "
+                    + "\(strengths.count) distinct strengths")
+            var sameSeed = Drift.Schedule(seed: seed)
+            let deterministic = events.allSatisfy { $0 == sameSeed.nextEvent() }
+            var otherSeed = Drift.Schedule(seed: seed + 1)
+            check(deterministic && events[0] != otherSeed.nextEvent(),
+                  "drift schedule is not deterministic per seed (same seed \(deterministic))")
+
+            // Net tempo: the drift only wobbles the waves, it does not speed the wallpaper up overall.
+            // ∫ factor dt over one event = duration + direction × strength × envelopeArea.
+            let twoHours = events.filter { $0.start < 7_200.0 }
+            let phase = twoHours.reduce(0.0) { $0 + Double($1.direction * $1.strength) * Drift.envelopeArea }
+            check(abs(phase) < 10.0, "drift shifts the wave clock by \(String(format: "%.2f", phase)) s over 2 h")
+
+            // Clock: 1.0 before and after an event, the event's own factor in between, idempotent, one shared schedule
+            let clock = XMBWaveDriftClock(seed: seed)
+            let first = events[0]
+            check(clock.factor(at: 0.0) == 1.0 && clock.factor(at: first.start - 0.001) == 1.0
+                    && clock.eventCount == 0 && clock.currentEvent == nil,
+                  "drift clock is not idle before the first event")
+            let plateau = clock.factor(at: first.start + 2.5)
+            let again = clock.factor(at: first.start + 2.5)
+            check(plateau == again && near(plateau, first.factor(at: first.start + 2.5)) && plateau != 1.0
+                    && clock.eventCount == 1 && clock.currentEvent == first,
+                  "drift clock at the plateau: \(plateau) (event \(first)), count \(clock.eventCount)")
+            check(clock.factor(at: first.end) == 1.0 && clock.currentEvent == nil,
+                  "drift clock does not return to 1.0 at the end of the event")
+
+            // Frame-by-frame sweep over 20 min of wave time: the factor stays inside 0.85…1.15, changes by less than
+            // 0.01 per frame (no jerk), and the clock starts exactly the events the schedule promises
+            let frame: TimeInterval = 1.0 / 60.0
+            var previous = 1.0 as Float
+            var largestStep: Float = 0
+            var insideBounds = true
+            var time: TimeInterval = 0
+            var lastSample: TimeInterval = 0
+            while time <= 1_200.0 {
+                let factor = clock.factor(at: time)
+                if factor < 1.0 - Drift.maxStrength || factor > 1.0 + Drift.maxStrength {
+                    insideBounds = false
+                }
+                largestStep = max(largestStep, abs(factor - previous))
+                previous = factor
+                lastSample = time
+                time += frame
+            }
+            let smooth = largestStep < 0.01
+            let expectedEvents = events.filter { $0.start <= lastSample }.count
+            check(insideBounds && smooth && clock.eventCount == expectedEvents,
+                  "drift sweep over \(lastSample) s: bounds \(insideBounds), max step per frame \(largestStep), "
+                    + "\(clock.eventCount) events instead of \(expectedEvents)")
+            waveDriftNote = String(
+                format: "Wave drift: waves speed up / slow down %.0f–%.0f %% for 5 s every %.0f–%.0f s of wave time "
+                    + "(500 events: gaps %.1f–%.1f s, faster %d / slower %d, factor %.3f–%.3f, max %.4f per frame, "
+                    + "net tempo shift over 2 h %+.2f s); sparkles, background and themes unaffected.",
+                Drift.minStrength * 100, Drift.maxStrength * 100, Drift.minGap, Drift.maxGap,
+                gaps.min() ?? 0, gaps.max() ?? 0, fastest, events.count - fastest,
+                events.compactMap { $0.direction < 0 ? 1.0 - $0.strength : nil }.min() ?? 0,
+                events.compactMap { $0.direction > 0 ? 1.0 + $0.strength : nil }.max() ?? 0,
+                largestStep, phase
+            )
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
             if let note = defaultConfigNote {
@@ -765,6 +876,9 @@ public enum XMBConfigSelfTest {
                 print(note)
             }
             if let note = singleInstanceNote {
+                print(note)
+            }
+            if let note = waveDriftNote {
                 print(note)
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",

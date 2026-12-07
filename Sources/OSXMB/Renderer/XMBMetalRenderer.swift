@@ -132,6 +132,8 @@ public final class XMBSharedGPUCore {
     fileprivate let startupClock = XMBStartupClock()
     /// Shutdown animation (fade to black → windows fade out), started by a quit request (`XMBShutdownAnimation`)
     private let shutdownClock = XMBShutdownClock()
+    /// Wave tempo drift (the waves briefly speed up / slow down every 2–5 min), one clock for all displays (§3.10)
+    fileprivate let waveDriftClock = XMBWaveDriftClock()
 
     // Presets
     public let presetBundle: XMBPresetBundle
@@ -146,6 +148,9 @@ public final class XMBSharedGPUCore {
     fileprivate var currentFrameSlot = 0
     fileprivate var lastSimTimestamp: CFTimeInterval = 0
     fileprivate var accumulatedTime: Float = 0
+    /// Wave-clock seconds the drift schedule runs on (`rawDt × waveSpeed`, without the drift itself, so the events stay
+    /// exactly 2–5 min apart; frozen while paused) (§3.10)
+    private var waveDriftTime: TimeInterval = 0
     // Theme → parameters (`XMBThemeTransition`): the wave & sparkle motion stay on one scene for every theme, the
     // look eases over ~1 s after a theme change; `currentThemeFrame` is shared by all displays of a frame.
     fileprivate var themeTransition: XMBThemeTransition
@@ -425,7 +430,11 @@ public final class XMBSharedGPUCore {
         // Configurator look (PS3 reference while the A/B comparison is held)
         let tune = settings.effectiveTuning
         let speedMul = Float(tune.waveSpeed)
-        let simDt = settings.isPaused ? 0.0 : (rawDt * speedMul)
+        let waveDt = settings.isPaused ? 0.0 : (rawDt * speedMul)
+        // Wave tempo drift (§3.10): 5 s of ±5–15 % every 2–5 min. The number of fixed 60 Hz steps follows, so the
+        // firmware step itself (cloth physics, lattice, clock) is untouched; sparkles keep their own clock below.
+        waveDriftTime += TimeInterval(waveDt)
+        let simDt = waveDt * waveDriftClock.factor(at: waveDriftTime)
         if !settings.isPaused {
             accumulatedTime += simDt
         }
