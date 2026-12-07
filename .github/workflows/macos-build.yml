@@ -36,8 +36,12 @@ jobs:
       - name: Configurator Self-Test (tuning registry, .osxmb codec, uniform layouts)
         run: |
           set -o pipefail
-          dist/OSXMB.app/Contents/MacOS/OSXMB --selftest 2>&1 | tee -a build.log
+          dist/OSXMB.app/Contents/MacOS/OSXMB --selftest 2>&1 | tee selftest.log | tee -a build.log
           plutil -lint dist/OSXMB.app/Contents/Info.plist | tee -a build.log
+          # Surface the measured numbers (firmware-wave statistics vs the console) as run annotations
+          grep -E "self-test passed|Firmware wave" selftest.log | while IFS= read -r line; do
+            echo "::notice title=Self-test::${line}"
+          done
 
       - name: Validate Metal Shader Syntax & Bundle Integrity
         run: |
