@@ -6,6 +6,7 @@ import simd
 
 public enum XMBColorMode: String, CaseIterable, Identifiable {
     case ps3Auto = "ps3_auto"           // Sync with real macOS date & time of day (12 months + day/night/yoake/higure)
+    case wallpaper = "wallpaper"        // One of the 24 original backgrounds (`month` + `timeOfDay` day / night), as is
     case fixedMonth = "fixed_month"     // Specific PS3 month (1...12) + chosen time of day
     case originalPreset = "preset"      // Raw PS3 override preset (day, night, yoake, higure, music_1, welcome_1, black, bright...)
     case customColor = "custom_color"   // User custom color with PS3 shading
@@ -15,6 +16,7 @@ public enum XMBColorMode: String, CaseIterable, Identifiable {
     public var title: String {
         switch self {
         case .ps3Auto: return "Авто по дате и времени (PS3)"
+        case .wallpaper: return "Оригинальные обои PS3 (24 варианта)"
         case .fixedMonth: return "Выбрать месяц и время суток"
         case .originalPreset: return "Оригинальные пресеты lines.qrc"
         case .customColor: return "Свой цвет"
@@ -200,6 +202,18 @@ public final class XMBSettings: ObservableObject {
             presetName: selectedPresetName,
             customColor: XMBColorRGB(r: customColorRed, g: customColorGreen, b: customColorBlue)
         )
+    }
+
+    /// Original wallpaper of the `wallpaper` color mode: `selectedMonth` + day / night (`timeOfDayChoice == .night`).
+    public var selectedWallpaper: XMBWallpaper {
+        XMBWallpaper(month: selectedMonth, isNight: timeOfDayChoice == .night)
+    }
+
+    /// Shows one of the 24 original wallpapers (switches to the `wallpaper` color mode).
+    public func selectWallpaper(_ wallpaper: XMBWallpaper) {
+        selectedMonth = wallpaper.month
+        timeOfDayChoice = wallpaper.isNight ? .night : .day
+        colorMode = .wallpaper
     }
 
     public func applyTheme(_ theme: XMBThemeSnapshot) {

@@ -82,7 +82,20 @@ public struct XMBSettingsView: View {
 
                 switch settings.colorMode {
                 case .ps3Auto:
-                    Text("Автоматически меняет цвет фона по 12 месяцам PS3 и плавно переходит между рассветом, днем, закатом и ночью.")
+                    Text("Автоматически меняет оригинальный фон PS3 по 12 месяцам и плавно переходит между дневной и ночной текстурой на рассвете и закате.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                case .wallpaper:
+                    XMBWallpaperGrid(
+                        settings: settings,
+                        cellSize: CGSize(width: 21, height: 14),
+                        spacing: 3,
+                        labelWidth: 30,
+                        showsMonthNumbers: false
+                    )
+                    Text(settings.selectedWallpaper.fullTitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

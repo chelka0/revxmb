@@ -262,12 +262,22 @@ public final class XMBSharedGPUCore {
             return fallbackWhite
         }
 
+        // The 24 original wallpapers, uploaded as `XMBWallpaperLoader` decodes them: day textures unchanged, night
+        // textures flipped (light part at the bottom of the screen).
+        func loadWallpaper(_ wallpaper: XMBWallpaper) -> MTLTexture {
+            if let pixels = XMBWallpaperLoader.pixels(for: wallpaper, resources: resDir),
+               let tex = XMBSharedGPUCore.makeTexture(device: dev, image: pixels) {
+                return tex
+            }
+            NSLog("[OSXMB] Missing wallpaper \(wallpaper.resourcePath), using fallback.")
+            return fallbackWhite
+        }
+
         var dayTexs: [MTLTexture] = []
         var nightTexs: [MTLTexture] = []
         for m in 1...12 {
-            let name = String(format: "%02d.png", m)
-            dayTexs.append(loadTex("textures/month_day/\(name)"))
-            nightTexs.append(loadTex("textures/month_night/\(name)"))
+            dayTexs.append(loadWallpaper(XMBWallpaper(month: m, isNight: false)))
+            nightTexs.append(loadWallpaper(XMBWallpaper(month: m, isNight: true)))
         }
         self.monthDayTextures = dayTexs
         self.monthNightTextures = nightTexs
@@ -304,50 +314,35 @@ public final class XMBSharedGPUCore {
     // MARK: - Texture Loading via CoreGraphics (deterministic linear RGBA8, no sRGB gamma distortion)
 
     private static func loadPNGTexture(device: MTLDevice, url: URL) -> MTLTexture? {
-        guard let dataProvider = CGDataProvider(url: url as CFURL),
-              let cgImage = CGImage(
-                  pngDataProviderSource: dataProvider,
-                  decode: nil,
-                  shouldInterpolate: false,
-                  intent: .defaultIntent
-              ) else {
+        guard let image = XMBWallpaperLoader.decodePNG(url: url) else {
             return nil
         }
+        return makeTexture(device: device, image: image)
+    }
 
-        let width = cgImage.width
-        let height = cgImage.height
-        let bytesPerRow = width * 4
-        var rawData = [UInt8](repeating: 0, count: height * bytesPerRow)
-
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                  data: &rawData,
-                  width: width,
-                  height: height,
-                  bitsPerComponent: 8,
-                  bytesPerRow: bytesPerRow,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-              ) else {
+    /// `rgba8Unorm` texture of decoded pixels; row 0 of `image` becomes texture row 0 (sampled at the top of the screen).
+    private static func makeTexture(device: MTLDevice, image: XMBPixelImage) -> MTLTexture? {
+        guard image.width > 0, image.height > 0, image.rgba.count == image.height * image.bytesPerRow else {
             return nil
         }
-
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba8Unorm,
-            width: width,
-            height: height,
+            width: image.width,
+            height: image.height,
             mipmapped: false
         )
         desc.usage = .shaderRead
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
-        tex.replace(
-            region: MTLRegionMake2D(0, 0, width, height),
-            mipmapLevel: 0,
-            withBytes: rawData,
-            bytesPerRow: bytesPerRow
-        )
+        image.rgba.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress {
+                tex.replace(
+                    region: MTLRegionMake2D(0, 0, image.width, image.height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: image.bytesPerRow
+                )
+            }
+        }
         return tex
     }
 
@@ -463,6 +458,8 @@ public final class XMBSharedGPUCore {
 
     // MARK: - Time-of-Day & Preset Resolution (authentic PS3 smooth transitions)
 
+    /// Month textures, scene hour and day ↔ night texture blend of the current theme (`XMBBackgroundState.resolve`;
+    /// raw presets other than `night` / `black` show the day texture, one of the 24 wallpapers shows only itself).
     public func resolveTimeAndMonth(settings: XMBSettings) -> (
         month1: Int,
         month2: Int,
@@ -470,52 +467,8 @@ public final class XMBSharedGPUCore {
         dayMinutes: Float,
         nightDayBlend: Float
     ) {
-        let cal = Calendar.current
-        let now = Date()
-        let comps = cal.dateComponents([.month, .day, .hour, .minute, .second], from: now)
-
-        let month1: Int
-        let month2: Int
-        let monthBlend: Float
-
-        if settings.colorMode == .fixedMonth {
-            month1 = max(1, min(12, settings.selectedMonth))
-            month2 = month1
-            monthBlend = 0.0
-        } else {
-            let m = max(1, min(12, comps.month ?? 1))
-            let day = Float(comps.day ?? 15)
-            // PS3 smoothly blends to the next month around mid-month (back_colours0.fpo -15 day Gaussian!)
-            month1 = m
-            month2 = (m % 12) + 1
-            monthBlend = simd_smoothstep(18.0, 31.0, day) * 0.45
-        }
-
-        let hourFloat: Float
-        let todChoice: XMBTimeOfDayChoice = (settings.colorMode == .ps3Auto) ? .auto : settings.timeOfDayChoice
-        switch todChoice {
-        case .auto:
-            let h = Float(comps.hour ?? 12)
-            let min = Float(comps.minute ?? 0)
-            let sec = Float(comps.second ?? 0)
-            hourFloat = h + min / 60.0 + sec / 3600.0
-        case .yoake:
-            hourFloat = 5.2
-        case .day:
-            hourFloat = 13.5
-        case .higure:
-            hourFloat = 19.2
-        case .night:
-            hourFloat = 0.5
-        }
-
-        // PS3 BACKGROUND.mnu curve:
-        // NIGHT2DAY BEGIN ~ 4.0..5.16, DAY2NIGHT BEGIN ~ 18.5..20.33
-        let dawnBlend = simd_smoothstep(4.2, 6.8, hourFloat)
-        let duskBlend = 1.0 - simd_smoothstep(18.2, 21.0, hourFloat)
-        let nightDayBlend = dawnBlend * duskBlend
-
-        return (month1, month2, monthBlend, hourFloat * 60.0, nightDayBlend)
+        let state = XMBBackgroundState.resolve(theme: settings.themeSnapshot)
+        return (state.month1, state.month2, state.monthBlend, state.dayMinutes, state.nightDayBlend)
     }
 
     private func resolveActiveParams(settings: XMBSettings) -> XMBResolvedParams {
@@ -675,12 +628,7 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
 
         // Resolve month & day/night blend
         let (m1, m2, mBlend, dayMin, ndBlend) = core.resolveTimeAndMonth(settings: settings)
-        let effectiveNightDay: Float
-        if settings.colorMode == .originalPreset {
-            effectiveNightDay = (settings.selectedPresetName == "night" || settings.selectedPresetName == "black") ? 0.0 : 1.0
-        } else {
-            effectiveNightDay = ndBlend
-        }
+        let effectiveNightDay = ndBlend
 
         let isCustom = (settings.colorMode == .customColor)
         let customRGB = settings.customColorSIMD

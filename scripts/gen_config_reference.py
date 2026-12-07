@@ -184,8 +184,11 @@ def main():
         "- Варианты: строковый id из таблицы (при импорте также название или числовое значение).",
         "- Допустим плоский вид ключа: `\"waveShape.amplitude\": 1.25` на верхнем уровне.",
         "- Значения вне диапазона ограничиваются, неизвестные ключи пропускаются — конфигуратор сообщает о каждом таком случае.",
-        "- `theme` (необязательно): `colorMode` = `ps3_auto` | `fixed_month` | `preset` | `custom_color`, `month` = 1…12,",
+        "- `theme` (необязательно): `colorMode` = `ps3_auto` | `wallpaper` | `fixed_month` | `preset` | `custom_color`, `month` = 1…12,",
         "  `timeOfDay` = `auto` | `yoake` | `day` | `higure` | `night`, `preset` = имя пресета `lines.qrc`, `customColor` = `#RRGGBB`.",
+        "- `\"colorMode\": \"wallpaper\"` — один из 24 оригинальных фонов PS3 как есть: `month` = месяц текстуры, `timeOfDay` = `night` —",
+        "  ночная текстура (перевёрнута, светлая часть внизу), любое другое значение — дневная. Пример:",
+        "  `\"theme\": { \"colorMode\": \"wallpaper\", \"month\": 9, \"timeOfDay\": \"night\" }`.",
         "",
     ]
     by_section = {}

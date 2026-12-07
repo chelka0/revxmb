@@ -30,7 +30,7 @@ struct BackgroundUniforms {
     float monthBlend;       // Fractional blend [0..1] between month1 and month2
     float nightDayBlend;    // 0.0 = Night, 1.0 = Day
     float nightBrightness;  // Minimum V floor at night
-    int colourShader;       // 0 = PS3 Monthly Day/Night HSV+Vignette (back_colours0), 1 = Music/Welcome (back_colours1)
+    int colourShader;       // 0 = the original month textures as is (back_colours0), 1 = Music/Welcome (back_colours1)
     float exposure;
     float whiteSqrRcp;
     float4 tune;            // Configurator: x = background brightness, y = background saturation (1.0 = PS3), zw = reserved
@@ -280,65 +280,24 @@ static float4 ps3_background_color(
         return float4(max(outCol, 0.0), 1.0);
     }
 
-    // Mode 0: Classic PS3 Monthly + Time-of-Day Shader (port of back_colours0.fpo)
-    // Pure-black background preset (`black` / `coldboot1` where `vgrad` is `0,0,0`): fast-return pitch black!
+    // Mode 0: the original firmware wallpapers (`lines.qrc.ori` `textures/month_bg/rgb|night/01..12.dds`, 64 x 32),
+    // shown as they are: the month's day texture and its night texture cross-faded by the time of day
+    // (`nightDayBlend`: 1 = day, 0 = night) and into the next month (`monthBlend`), with the exact quintic texel
+    // smoothing of `back_colours0.fpo`. Night textures are flipped on load (`XMBWallpaperLoader`), so their light part
+    // is at the bottom; day textures are uploaded unchanged. No relighting: one of the 24 variants
+    // (`XMBColorMode.wallpaper`) is exactly its texture (+ the configurator's `background.brightness/saturation`).
+    // Pure-black presets (`black` / `coldboot1`, where `vgrad` is `0,0,0`): fast-return pitch black!
     if (max(in.vgrad.r, max(in.vgrad.g, in.vgrad.b)) < 0.004) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    // Note: Day DDS maps have bright lower-right at (x=1, y=1), while Night DDS maps are stored OpenGL bottom-up (bright at y=0 -> flip Y!)
-    float2 smoothDayUV = quintic_tex_uv(uv, float2(64.0, 32.0));
-    float2 smoothNightUV = quintic_tex_uv(float2(uv.x, 1.0 - uv.y), float2(64.0, 32.0));
+    float2 smoothUV = quintic_tex_uv(uv, float2(64.0, 32.0));
+    float3 dayBase = mix(monthDay1.sample(linearClamp, smoothUV).rgb,
+                         monthDay2.sample(linearClamp, smoothUV).rgb, bg.monthBlend);
+    float3 nightBase = mix(monthNight1.sample(linearClamp, smoothUV).rgb,
+                           monthNight2.sample(linearClamp, smoothUV).rgb, bg.monthBlend);
 
-    float3 dayTex1 = monthDay1.sample(linearClamp, smoothDayUV).rgb;
-    float3 dayTex2 = monthDay2.sample(linearClamp, smoothDayUV).rgb;
-    float3 dayBase = mix(dayTex1, dayTex2, bg.monthBlend);
-
-    float3 nightTex1 = monthNight1.sample(linearClamp, smoothNightUV).rgb;
-    float3 nightTex2 = monthNight2.sample(linearClamp, smoothNightUV).rgb;
-    float3 nightBase = mix(nightTex1, nightTex2, bg.monthBlend);
-
-    // Convert day monthly texture to HSV and apply PS3 time-of-day glow anchored toward bottom-right
-    float3 hsv1 = rgb2hsv_ps3(dayTex1);
-    float3 hsv2 = rgb2hsv_ps3(dayTex2);
-    // Shortest-arc hue interpolation between consecutive months
-    float dh = hsv2.x - hsv1.x;
-    if (dh > 0.5) dh -= 1.0;
-    if (dh < -0.5) dh += 1.0;
-    float hue = fract(hsv1.x + dh * bg.monthBlend + 1.0);
-    float sat = mix(hsv1.y, hsv2.y, bg.monthBlend);
-    float val = mix(hsv1.z, hsv2.z, bg.monthBlend);
-
-    // Authentic PS3 XMB illumination: deep rich shadow in upper-left, warm radiant glow in lower-right!
-    float dayAngle = (bg.dayTime - 720.0) * (3.14159265 / 720.0);
-    float2 sunCenter = float2(0.78 - 0.14 * sin(dayAngle), 0.78 - 0.12 * (1.0 - cos(dayAngle)));
-    float2 sunDelta = (uv - sunCenter) * float2(0.92, 1.25);
-    float sunGlow = exp2(-dot(sunDelta, sunDelta) * 1.55);
-
-    // Diagonal sweep brightening toward bottom-right (uv.x -> 1, uv.y -> 1) and deepening top-left (uv.x -> 0, uv.y -> 0)
-    float diagToBottomRight = saturate(uv.x * 0.46 + uv.y * 0.58);
-    float diagSweep = mix(0.54, 1.06, smoothstep(0.0, 1.0, diagToBottomRight));
-    float cornerVig = 1.0 - 0.24 * dot(uv - float2(0.60, 0.58), (uv - float2(0.60, 0.58)) * float2(1.0, 1.35));
-
-    float dayV = val * diagSweep * cornerVig * mix(0.76, 1.22, sunGlow);
-    float dayS = saturate(sat * mix(1.08, 0.74, sunGlow * 0.68));
-    float3 dayLit = hsv2rgb_ps3(float3(hue, dayS, saturate(dayV)));
-    // Blend raw monthly gradient texture detail
-    dayLit = mix(dayLit, dayBase * diagSweep * mix(0.78, 1.18, sunGlow), 0.28);
-
-    // Night illumination: luminous horizon glow in the bottom-right corner fading into deep midnight top-left
-    float2 moonDelta = (uv - float2(0.80, 0.80)) * float2(0.88, 1.28);
-    float nightGlow = exp2(-dot(moonDelta, moonDelta) * 1.75);
-    float nightDiag = mix(0.42, 1.12, diagToBottomRight);
-    float3 nightLit = nightBase * nightDiag * (0.36 + 0.74 * nightGlow) * cornerVig;
-    // Subtle dark atmospheric floor
-    float3 nightFloor = hsv2rgb_ps3(float3(hue, sat * 0.58, max(bg.nightBrightness * 0.15, 0.025) * (0.35 + 0.65 * nightGlow)));
-    nightLit = max(nightLit * 0.90, nightFloor);
-
-    // Blend Night <-> Day (smooth transitions at Yoake dawn and Higure dusk)
-    float3 finalBg = mix(nightLit, dayLit, saturate(bg.nightDayBlend));
-    finalBg *= in.vgrad;
-
+    float3 finalBg = mix(nightBase, dayBase, saturate(bg.nightDayBlend)) * in.vgrad;
     return float4(max(finalBg, 0.0), 1.0);
 }
 

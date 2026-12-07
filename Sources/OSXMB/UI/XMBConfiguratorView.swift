@@ -754,6 +754,34 @@ struct XMBThemeSection: View {
                 }
                 .frame(maxWidth: 460)
                 modeControls
+                Divider()
+                Text("Оригинальные обои PS3 — 24 варианта")
+                    .font(.subheadline.weight(.semibold))
+                // Largest grid that fits the pane (the window can be as narrow as 860 pt next to the sidebar)
+                ViewThatFits(in: .horizontal) {
+                    XMBWallpaperGrid(
+                        settings: settings,
+                        cellSize: CGSize(width: 48, height: 30),
+                        spacing: 6,
+                        labelWidth: 40,
+                        showsMonthNumbers: true
+                    )
+                    XMBWallpaperGrid(
+                        settings: settings,
+                        cellSize: CGSize(width: 34, height: 22),
+                        spacing: 5,
+                        labelWidth: 36,
+                        showsMonthNumbers: true
+                    )
+                    XMBWallpaperGrid(
+                        settings: settings,
+                        cellSize: CGSize(width: 21, height: 14),
+                        spacing: 3,
+                        labelWidth: 30,
+                        showsMonthNumbers: false
+                    )
+                }
+                XMBHelpText(text: "Фоны прошивки PS3 (textures/month_bg) как есть: 12 месяцев днём и ночью. Ночные перевёрнуты — светлая часть внизу. Щелчок по варианту включает режим «Оригинальные обои PS3». Яркость и насыщенность фона — в параметрах ниже (100 % и 100 % — текстура точь-в-точь).")
                 XMBHelpText(text: "Тема фона сохраняется в конфиг, если в панели сверху включено «Тема фона».")
             }
             .padding(.vertical, 6)
@@ -768,7 +796,9 @@ struct XMBThemeSection: View {
     private var modeControls: some View {
         switch settings.colorMode {
         case .ps3Auto:
-            XMBHelpText(text: "Цвет меняется по 12 месяцам PS3 и плавно переходит между рассветом, днём, закатом и ночью.")
+            XMBHelpText(text: "Оригинальный фон меняется по 12 месяцам PS3 и плавно переходит между дневной и ночной текстурой на рассвете и закате.")
+        case .wallpaper:
+            XMBHelpText(text: "Фон — оригинальная текстура PS3 «\(settings.selectedWallpaper.fullTitle)» без перекраски. Выберите любой из 24 вариантов ниже.")
         case .fixedMonth:
             Picker("Месяц", selection: $settings.selectedMonth) {
                 ForEach(1...12, id: \.self) { m in

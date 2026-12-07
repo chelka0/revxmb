@@ -243,9 +243,95 @@ public enum XMBConfigSelfTest {
             }
         }
 
+        // 14. The 24 original wallpapers (`textures/month_day|month_night/01..12.png`): every texture loads (64 × 32), day
+        //     textures are uploaded exactly as stored, night textures flipped (light part at the bottom of the screen);
+        //     every variant survives the theme round trip and puts only its own texture on screen.
+        var wallpaperNote: String?
+        if let resources = XMBResourceLocator.resourcesDirectory() {
+            var loaded = 0
+            var lightAtBottom = 0
+            for wallpaper in XMBWallpaper.all {
+                let url = resources.appendingPathComponent(wallpaper.resourcePath)
+                guard let stored = XMBWallpaperLoader.decodePNG(url: url),
+                      let uploaded = XMBWallpaperLoader.pixels(for: wallpaper, resources: resources) else {
+                    check(false, "wallpaper \(wallpaper.id) missing: \(wallpaper.resourcePath)")
+                    continue
+                }
+                loaded += 1
+                check(stored.width == 64 && stored.height == 32,
+                      "wallpaper \(wallpaper.id) is \(stored.width)×\(stored.height), expected 64×32")
+                let half = uploaded.height / 2
+                let top = uploaded.meanLuminance(rows: 0..<half)
+                let bottom = uploaded.meanLuminance(rows: half..<uploaded.height)
+                if wallpaper.isNight {
+                    check(uploaded == stored.flippedVertically(), "night wallpaper \(wallpaper.id) is not flipped on upload")
+                    check(bottom > top, "night wallpaper \(wallpaper.id): light part not at the bottom (top "
+                            + String(format: "%.3f", top) + ", bottom " + String(format: "%.3f", bottom) + ")")
+                    if bottom > top {
+                        lightAtBottom += 1
+                    }
+                } else {
+                    check(uploaded == stored, "day wallpaper \(wallpaper.id) changed on upload")
+                }
+
+                let theme = wallpaper.theme()
+                check(XMBWallpaper(theme: theme) == wallpaper, "wallpaper \(wallpaper.id) does not map back from its theme")
+                let state = XMBBackgroundState.resolve(theme: theme)
+                let expectedBlend: Float = wallpaper.isNight ? 0.0 : 1.0
+                let sameMonth = state.month1 == wallpaper.month && state.month2 == wallpaper.month
+                check(sameMonth && state.monthBlend == 0.0 && state.nightDayBlend == expectedBlend,
+                      "wallpaper \(wallpaper.id) shows other textures: \(state)")
+                do {
+                    // The custom color travels as `#RRGGBB` (8-bit), so it is compared as hex like in check 13.
+                    let wallpaperDocument = XMBConfigDocument(name: "Wallpaper", tuning: reference, theme: theme)
+                    let (decoded, report) = try XMBConfigFile.decode(XMBConfigFile.encode(wallpaperDocument))
+                    let cleanImport = report.clampedKeys.isEmpty && report.invalidKeys.isEmpty && report.unknownKeys.isEmpty
+                    if let back = decoded.theme {
+                        let sameVariant = back.colorMode == .wallpaper && XMBWallpaper(theme: back) == wallpaper
+                        let sameRest = back.timeOfDay == theme.timeOfDay && back.presetName == theme.presetName
+                            && back.customColor.hexString == theme.customColor.hexString
+                        check(sameVariant && sameRest && cleanImport, "wallpaper \(wallpaper.id) theme round trip failed")
+                    } else {
+                        check(false, "wallpaper \(wallpaper.id) theme not written")
+                    }
+                } catch {
+                    check(false, "wallpaper \(wallpaper.id) theme decode threw: \(error.localizedDescription)")
+                }
+            }
+            wallpaperNote = "Wallpapers: \(loaded) of 24 original textures loaded (64×32), night ones flipped "
+                + "with the light part at the bottom: \(lightAtBottom) of 12."
+        } else {
+            check(false, "resources directory not found: the 24 wallpapers cannot be checked")
+        }
+        // The clock-driven modes keep their schedule: the default theme (`yoake` preset) shows the day texture, the
+        // `night` preset the night texture, PS3 auto follows the hour.
+        check(XMBBackgroundState.resolve(theme: .standard).nightDayBlend == 1.0,
+              "default theme (yoake preset) does not show the day texture")
+        var nightPresetTheme = XMBThemeSnapshot.standard
+        nightPresetTheme.presetName = "night"
+        check(XMBBackgroundState.resolve(theme: nightPresetTheme).nightDayBlend == 0.0,
+              "night preset does not show the night texture")
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC") ?? utc.timeZone
+        if let midnight = utc.date(from: DateComponents(year: 2026, month: 9, day: 5, hour: 0, minute: 30)),
+           let afternoon = utc.date(from: DateComponents(year: 2026, month: 9, day: 5, hour: 13, minute: 30)) {
+            var autoTheme = XMBThemeSnapshot.standard
+            autoTheme.colorMode = .ps3Auto
+            let night = XMBBackgroundState.resolve(theme: autoTheme, date: midnight, calendar: utc)
+            let day = XMBBackgroundState.resolve(theme: autoTheme, date: afternoon, calendar: utc)
+            check(night.month1 == 9 && night.month2 == 10 && night.monthBlend == 0.0
+                    && night.nightDayBlend == 0.0 && day.nightDayBlend == 1.0,
+                  "PS3 auto background schedule wrong: \(night), \(day)")
+        } else {
+            check(false, "self-test dates could not be built")
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
             if let note = defaultConfigNote {
+                print(note)
+            }
+            if let note = wallpaperNote {
                 print(note)
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",

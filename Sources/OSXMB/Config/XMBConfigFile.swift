@@ -17,6 +17,9 @@ import UniformTypeIdentifiers
 //   "theme": { "colorMode": "preset", "month": 4, "timeOfDay": "day", "preset": "yoake", "customColor": "#1F5CC7" }
 // }
 //
+// `theme.colorMode` = `ps3_auto` | `wallpaper` | `fixed_month` | `preset` | `custom_color`. `wallpaper` (OSXMB 1.3) is one
+// of the 24 original backgrounds stored in the existing keys: `month` + `timeOfDay` (`night` = night texture).
+//
 // Reading is deliberately tolerant: missing keys fall back to the defaults (OG XMB), out-of-range numbers are
 // clamped, unknown keys are skipped and reported, numbers may be written as strings ("1,25"), colors as "#RRGGBB",
 // [r, g, b] (0...1 or 0...255) or {"r":…,"g":…,"b":…}, choices by id ("ffd1") or by number.
