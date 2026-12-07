@@ -932,6 +932,95 @@ public enum XMBConfigSelfTest {
                 + "\(String(format: "%.3f", 1.0 + 2.0 * Drift.maxStrength)), and the schedule ignores the setting."
         }
 
+        // 21. Measured per-frame CPU cost of the wave pipeline + a checksum of the geometry it produces.
+        //     Timings are printed, never asserted (a shared CI runner varies); the checksum is what proves that an
+        //     optimization left the waves bit-identical between two runs of the same runner, and the determinism check
+        //     below proves the checksum does not depend on anything but the code.
+        var wavePerfNote: String?
+        do {
+            /// Average wall time of `body` over `iterations`, in milliseconds.
+            func measure(_ iterations: Int, _ body: () -> Void) -> Double {
+                let start = CFAbsoluteTimeGetCurrent()
+                for _ in 0..<iterations {
+                    body()
+                }
+                return (CFAbsoluteTimeGetCurrent() - start) * 1_000.0 / Double(iterations)
+            }
+            /// FNV-1a over the raw bytes of the produced vertices.
+            func checksum(of sim: XMBSplineSimulator) -> UInt64 {
+                var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+                sim.vertices.withUnsafeBytes { raw in
+                    for byte in raw {
+                        hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+                    }
+                }
+                return hash
+            }
+            /// A production-mesh simulator advanced by `frames` fixed 60 Hz frames under the default parameters.
+            func runProductionSim(frames: Int) -> XMBSplineSimulator {
+                let sim = XMBSplineSimulator()   // 512 × 192, the shipped mesh
+                let params = XMBResolvedParams()
+                for _ in 0..<frames {
+                    sim.update(time: 0.0, dt: 1.0 / 60.0, aspect: 16.0 / 9.0, params: params)
+                }
+                return sim
+            }
+
+            let warmUp = 30
+            let measured = 60
+            let sim = runProductionSim(frames: warmUp)
+            let params = XMBResolvedParams()
+            let vertexCount = sim.vertices.count
+            let updateMs = measure(measured) {
+                sim.update(time: 0.0, dt: 1.0 / 60.0, aspect: 16.0 / 9.0, params: params)
+            }
+            let digest = checksum(of: sim)
+
+            // The upload copy of the whole vertex buffer, once per frame
+            let bytes = vertexCount * MemoryLayout<XMBSplineSimulator.PackedWaveVertex>.stride
+            let destination = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 16)
+            defer { destination.deallocate() }
+            let copyMs = measure(measured) {
+                sim.vertices.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        destination.copyMemory(from: base, byteCount: bytes)
+                    }
+                }
+            }
+
+            // The other per-frame CPU work: the theme frame (calendar resolve + the preset look-up behind it)
+            var themeFrameMs = 0.0
+            var resolveMs = 0.0
+            if let presets = XMBResourceLocator.loadPresetBundle() {
+                var transition = XMBThemeTransition(bundle: presets)
+                let theme = XMBThemeSnapshot.standard
+                let date = Date(timeIntervalSince1970: 1_600_000_000)
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+                var sceneClock = 0.0
+                themeFrameMs = measure(measured) {
+                    sceneClock += 1.0 / 60.0
+                    _ = transition.frame(theme: theme, date: date, now: sceneClock, calendar: calendar)
+                }
+                resolveMs = measure(measured) {
+                    _ = XMBBackgroundState.resolve(theme: theme, date: date, calendar: calendar)
+                }
+            }
+
+            // The geometry is a pure function of the code and the number of steps: the same digest twice
+            let again = checksum(of: runProductionSim(frames: warmUp + measured))
+            check(again == digest, "the wave geometry is not deterministic: 0x\(String(digest, radix: 16)) "
+                + "vs 0x\(String(again, radix: 16)) after the same \(warmUp + measured) frames")
+
+            wavePerfNote = String(
+                format: "Wave perf: %d×%d mesh (%d vertices) per 60 Hz frame — surface update %.2f ms, vertex copy "
+                    + "%.2f ms (%d KB), theme frame %.3f ms (calendar resolve %.3f ms); total %.2f ms of the 16.67 ms "
+                    + "budget, geometry digest 0x%016llx.",
+                sim.numU, sim.numV, vertexCount, updateMs, copyMs, bytes / 1024, themeFrameMs, resolveMs,
+                updateMs + copyMs + themeFrameMs, digest
+            )
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
             if let note = defaultConfigNote {
@@ -956,6 +1045,9 @@ public enum XMBConfigSelfTest {
                 print(note)
             }
             if let note = waveDriftSettingNote {
+                print(note)
+            }
+            if let note = wavePerfNote {
                 print(note)
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",
