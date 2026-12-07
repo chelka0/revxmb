@@ -13,8 +13,37 @@ public final class XMBAppDelegate: NSObject, NSApplicationDelegate {
     private var isPlayingShutdown = false
     /// The user logs out, restarts or shuts down the Mac (`NSWorkspace.willPowerOffNotification`).
     private var systemIsPoweringOff = false
+    /// Lock that keeps one client on screen; held for the whole lifetime of this process (§3.9).
+    private let singleInstanceLock: XMBSingleInstanceLock
+    private let singleInstanceOutcome: XMBSingleInstanceOutcome
+
+    public init(singleInstanceLock: XMBSingleInstanceLock, singleInstanceOutcome: XMBSingleInstanceOutcome) {
+        self.singleInstanceLock = singleInstanceLock
+        self.singleInstanceOutcome = singleInstanceOutcome
+        super.init()
+    }
+
+    /// This copy lost the single-instance race: it reports the error and exits without creating or changing anything.
+    private var isDuplicateInstance: Bool {
+        if case .alreadyRunning = singleInstanceOutcome {
+            return true
+        }
+        return false
+    }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Уже запущенный клиент: вторая копия выдаёт ошибку и выходит, не создавая ни окон, ни значка в меню-баре (§3.9)
+        switch singleInstanceOutcome {
+        case .alreadyRunning(let pid, let lockPath):
+            reportAlreadyRunning(pid: pid, lockPath: lockPath)
+        case .unavailable(let reason, _):
+            FileHandle.standardError.write(Data(
+                "OSXMB: single-instance lock unavailable (\(reason)); starting anyway.\n".utf8
+            ))
+        case .acquired:
+            break
+        }
+
         let args = CommandLine.arguments
         let previewOnly = args.contains("--window") || args.contains("--preview")
 
@@ -49,7 +78,26 @@ public final class XMBAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        // A duplicate copy must not overwrite the settings the running client is using
+        guard !isDuplicateInstance else { return }
         XMBSettings.shared.saveTuningNow()
+    }
+
+    // MARK: - Single Instance (§3.9)
+
+    /// Error of the second copy: a critical alert plus a line in stderr, then the process exits with a failure status.
+    /// `exit` (not `NSApp.terminate`) skips `applicationWillTerminate`, so the running client keeps its settings.
+    private func reportAlreadyRunning(pid: pid_t?, lockPath: String) -> Never {
+        let report = XMBSingleInstanceLock.report(pid: pid, lockPath: lockPath)
+        FileHandle.standardError.write(Data((report.consoleLine + "\n").utf8))
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = report.title
+        alert.informativeText = report.message
+        alert.addButton(withTitle: "Закрыть эту копию")
+        alert.runModal()
+        exit(EXIT_FAILURE)
     }
 
     // MARK: - Shutdown Animation (`XMBShutdownAnimation`)
@@ -59,6 +107,10 @@ public final class XMBAppDelegate: NSObject, NSApplicationDelegate {
     /// исчезновение черного фона с затуханием в 1 сек»), then quits. A logout / restart / shutdown of the Mac quits at
     /// once, and so does an app without a wallpaper on screen.
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // A duplicate copy has no wallpaper on screen and never plays the shutdown animation
+        if isDuplicateInstance {
+            return .terminateNow
+        }
         let decision = XMBShutdownAnimation.decision(
             alreadyRunning: isPlayingShutdown,
             systemQuit: systemIsPoweringOff || Self.quitRequestedBySystem(),
@@ -230,8 +282,16 @@ struct OSXMBMain {
             exit(passed ? 0 : 1)
         }
 
+        // Один экземпляр: блокировка берётся до создания окон, чтобы вторая копия не нарисовала вторые обои (§3.9).
+        // `--selftest` (CI) до этого места не доходит: он не создаёт окон и блокировку не берёт.
+        let singleInstanceLock = XMBSingleInstanceLock()
+        let singleInstanceOutcome = singleInstanceLock.acquire()
+
         let app = NSApplication.shared
-        let delegate = XMBAppDelegate()
+        let delegate = XMBAppDelegate(
+            singleInstanceLock: singleInstanceLock,
+            singleInstanceOutcome: singleInstanceOutcome
+        )
         app.delegate = delegate
         app.run()
     }

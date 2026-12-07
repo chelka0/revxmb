@@ -1,5 +1,8 @@
 import Foundation
 import simd
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// Headless self-test of the configurator registry and the `*.osxmb` codec.
 /// Run with `OSXMB.app/Contents/MacOS/OSXMB --selftest [--default-config "configs/OG XMB.osxmb"]` (CI does) — exits with
@@ -667,6 +670,83 @@ public enum XMBConfigSelfTest {
                 + "(0.50 at 2.5 s), quit at 3 s; logout / restart / shutdown and a second request never wait."
         }
 
+        // 18. Single instance (§3.9): a second copy gets an error instead of drawing a second wallpaper. The lock is
+        //     `flock` on a file, so the kernel drops it when the owner dies; `--selftest` never takes the real one.
+        var singleInstanceNote: String?
+        do {
+            let lockName = XMBSingleInstanceLock.fileName
+            check(lockName == "osxmb.lock", "lock file name is \(lockName)")
+            let defaultLock = XMBSingleInstanceLock.defaultLockURL
+            check(defaultLock.lastPathComponent == lockName
+                    && defaultLock.deletingLastPathComponent().lastPathComponent == "OSXMB"
+                    && defaultLock.path.contains("Application Support"),
+                  "default lock path is \(defaultLock.path)")
+            // The same directory as the config library (`~/Library/Application Support/OSXMB/Configs`)
+            let lockDirectory = defaultLock.deletingLastPathComponent()
+            let libraryDirectory = XMBConfiguratorModel.libraryDirectory.deletingLastPathComponent()
+            check(lockDirectory.lastPathComponent == "OSXMB"
+                    && lockDirectory.lastPathComponent == libraryDirectory.lastPathComponent
+                    && defaultLock.path.hasSuffix("/OSXMB/\(lockName)"),
+                  "lock lives in \(lockDirectory.path), the config library in \(libraryDirectory.path)")
+
+            let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("osxmb-selftest-\(getpid())", isDirectory: true)
+            let path = directory.appendingPathComponent(lockName)
+            let first = XMBSingleInstanceLock()
+            let second = XMBSingleInstanceLock()
+            defer {
+                first.release()
+                second.release()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let taken = first.acquire(at: path)
+            check(taken == .acquired && first.isHeld, "first acquire gave \(taken)")
+            // The owner's PID is published in the file for the error text of the next copy
+            check(XMBSingleInstanceLock.pidOfHolder(at: path) == getpid(),
+                  "lock file does not hold our pid (\(String(describing: try? String(contentsOf: path, encoding: .utf8))))")
+            let blocked = second.acquire(at: path)
+            check(blocked == .alreadyRunning(pid: getpid(), lockPath: path.path) && !second.isHeld,
+                  "second acquire gave \(blocked) instead of alreadyRunning(pid \(getpid()))")
+            // Acquiring twice on one lock object keeps the first lock (no self-conflict)
+            check(first.acquire(at: path) == .acquired && first.isHeld, "re-acquiring our own lock failed")
+            first.release()
+            check(!first.isHeld && second.acquire(at: path) == .acquired && second.isHeld,
+                  "the lock did not pass to the next copy after release")
+            second.release()
+
+            // An unusable lock (a regular file where the directory should be) must not stop the app: fail open
+            let blocking = directory.appendingPathComponent("blocking-file")
+            try? Data("x".utf8).write(to: blocking)
+            let broken = XMBSingleInstanceLock()
+            let brokenOutcome = broken.acquire(at: blocking.appendingPathComponent(lockName))
+            if case .unavailable(let reason, let reportedPath) = brokenOutcome {
+                check(!broken.isHeld && reportedPath == blocking.appendingPathComponent(lockName).path
+                        && !reason.isEmpty, "unusable lock reported \(brokenOutcome)")
+            } else {
+                check(false, "unusable lock gave \(brokenOutcome) instead of unavailable")
+            }
+
+            // A stale PID (owner gone) is not reported as a running client; garbage is not a PID at all
+            let stale = directory.appendingPathComponent("stale.lock")
+            try? Data("not-a-pid\n".utf8).write(to: stale)
+            check(XMBSingleInstanceLock.pidOfHolder(at: stale) == nil, "garbage in the lock file reads as a pid")
+            try? Data("99999\n".utf8).write(to: stale)
+            check(XMBSingleInstanceLock.pidOfHolder(at: stale) == nil || kill(99_999, 0) == 0,
+                  "a dead pid is reported as the running client")
+
+            // The error text names the running client and the lock, so the user knows what to close
+            let withPID = XMBSingleInstanceLock.report(pid: 4242, lockPath: "/tmp/osxmb.lock")
+            let withoutPID = XMBSingleInstanceLock.report(pid: nil, lockPath: "/tmp/osxmb.lock")
+            check(withPID.title == "OSXMB уже запущен"
+                    && withPID.message.contains("4242") && withPID.message.contains("/tmp/osxmb.lock")
+                    && withPID.message.contains("Выход") && withPID.consoleLine.contains("4242")
+                    && withPID != withoutPID && !withoutPID.message.contains("PID"),
+                  "already-running error text: \(withPID.title) / \(withPID.message)")
+            singleInstanceNote = "Single instance: flock on ~/Library/Application Support/OSXMB/osxmb.lock — the second "
+                + "copy gets a critical error (PID of the running client named) and exits with a failure status, "
+                + "drawing nothing and saving nothing; the lock is dropped by the kernel on crash; --selftest skips it."
+        }
+
         if failures.isEmpty {
             print("OSXMB config self-test passed: \(checks) checks, \(specs.count) configurator parameters, \(XMBTuning.builtInPresets.count) presets.")
             if let note = defaultConfigNote {
@@ -682,6 +762,9 @@ public enum XMBConfigSelfTest {
                 print(note)
             }
             if let note = shutdownNote {
+                print(note)
+            }
+            if let note = singleInstanceNote {
                 print(note)
             }
             print(String(format: "Firmware wave: %.2f of the mesh on screen, median depth %.2f, %.5f NDC per frame.",
