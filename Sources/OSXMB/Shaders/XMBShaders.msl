@@ -297,8 +297,9 @@ struct WaveVarying {
     float4 position [[position]]; // `o[POS]`  = pre-projected clip-space `oldpos`
     float2 tex0;                  // `o[TEX0]` = `float2(oldcrd.x, atten)`
     float4 tex1;                  // `o[TEX1]` = `float4(_Fresnel*atten, _Brightness*atten, |dot(E,N)|*atten, oldcrd.y)`
-    float3 viewPos3;              // Interpolated view-space position `(vx, vy, nw)` for zero-facet per-pixel Fresnel
-    float3 viewNrm3;              // Interpolated view-space patch Jacobian `oldnrm.xyz`
+    // `[[sample_perspective]]` evaluates `viewPos3` & `viewNrm3` per MSAA sub-sample (4x/8x SSAA on silhouettes & fold crests!)
+    float3 viewPos3 [[sample_perspective]];
+    float3 viewNrm3 [[sample_perspective]];
     float screenX;                // Normalized `[0..1]` horizontal coordinate for `LinesController.vpo` `hgradcol`
 };
 
@@ -379,22 +380,23 @@ fragment float4 wave_fragment(
     float atten = (abs(dot(E, in.viewNrm3)) * invPosLen) * u.mipmapBias;
 
     // Screen-space geometric / specular anti-aliasing + thickened, softly rolled PS3 silhouette rim:
-    // Broadened minimum optical rim thickness (`0.020..0.135`) so grazing edges and fold crests look like
-    // thick, rounded blown-glass walls (`image-2..9.png`) with zero razor-sharp outer edges!
+    // Crisp interior gloss (`0.015..0.115`) paired with per-sample SSAA (`[[sample_perspective]]`) and
+    // derivative-scaled sub-pixel silhouette coverage (`silhouetteFeather`) for butter-smooth wave edges!
     float dEdotN = length(float2(dfdx(signedEdotN), dfdy(signedEdotN)));
     float3 dNdx = dfdx(N);
     float3 dNdy = dfdy(N);
     float nrmRough = sqrt(max(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.0));
-    float aaWidth = clamp(dEdotN * 0.88 + nrmRough * 0.42, 0.020, 0.135);
+    float aaWidth = clamp(dEdotN * 0.76 + nrmRough * 0.36, 0.015, 0.115);
 
     // Smooth hyperbolic `sqrt(x^2 + sigma^2)` gives grazing silhouettes (`signedEdotN == 0`) a plush,
-    // rounded glass-wall thickness instead of a paper-thin sharp cut!
-    float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.65 + 0.00055);
+    // rounded glass-wall thickness without blurring crisp fold reflections!
+    float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.52 + 0.00040);
 
-    // Wide, velvety grazing silhouette rolloff: smoothly feathers energy from `|E·N| = 0` across `[0..0.088]`
-    // so every outer & folded wave silhouette dissolves softly instead of ending in a crisp geometric step!
-    float silhouetteFeather = smoothstep(0.0, 0.072 + aaWidth * 0.62, absEdotN);
-    silhouetteFeather *= smoothstep(0.0, 0.036 + aaWidth * 0.35, absEdotN);
+    // Sub-pixel derivative-aware silhouette anti-aliasing: scales directly with `fwidth(signedEdotN)` (`dEdotN`)
+    // so grazing fold & outer wave edges have true analytical anti-aliasing on top of 8x/4x per-sample MSAA!
+    float edgePixelWidth = max(dEdotN * 1.45, 0.022);
+    float silhouetteFeather = smoothstep(0.0, 0.056 + edgePixelWidth * 0.85, absEdotN);
+    silhouetteFeather *= smoothstep(0.0, 0.024 + edgePixelWidth * 0.55, absEdotN);
 
     // Anti-aliased longitudinal 408-thread silk/glass micro-fibers (`freslutstripes.png`, `_Spacing = 407.658`):
     // Subtle satin micro-grain (`0.34`) so reflections look like ultra-smooth liquid glass/silk (`image-4,6,9`)!
@@ -496,40 +498,66 @@ fragment float4 wave_only_composite_fragment(
     texture2d<float> bgTex [[texture(1)]],
     sampler linearClamp [[sampler(0)]]
 ) {
-    // Dedicated optical Gaussian/B-spline wave-buffer blur (PS3 720p `LinesEdge.fpo` softness scaled to Retina 4K/5K!):
-    // Sampling `waveAccumTex.rg` (`r = body+rim+caustic`, `g = specular clearcoat`) with a smooth 13-tap multi-ring
-    // kernel softens ONLY the wave's sharp polygon/silhouette boundaries into a plush, thick liquid-glass cushion!
+    // Directional / Edge-Aware Anti-Aliasing + Subtle PS3 `LinesEdge.fpo` Cushion:
+    // - Keeps interior glossy reflections crisp and un-muddied (reduced global blur!),
+    // - Detects silhouette & fold-edge luminance gradients `(gradX, gradY)` and applies sub-pixel tangent
+    //   anti-aliasing right along the wave contour + a gentle soft halo only on outer edges!
     float2 texDims = float2(waveAccumTex.get_width(), waveAccumTex.get_height());
     float2 px = 1.0 / max(texDims, float2(1.0));
-    float resScale = clamp(texDims.y / 1080.0, 1.0, 2.4);
-    float2 r1 = px * (1.45 * resScale);
-    float2 r2 = px * (3.10 * resScale);
+    float resScale = clamp(texDims.y / 1080.0, 1.0, 2.1);
+
+    // Compact radii (dialed back from `1.45 / 3.10` -> `0.95 / 1.95`) so interior sheen stays crystal-sharp!
+    float2 r1 = px * (0.95 * resScale);
+    float2 r2 = px * (1.95 * resScale);
 
     float2 c0 = waveAccumTex.sample(linearClamp, in.uv).rg;
 
-    float2 inner =
-        waveAccumTex.sample(linearClamp, in.uv + float2( r1.x,  r1.y)).rg +
-        waveAccumTex.sample(linearClamp, in.uv + float2(-r1.x,  r1.y)).rg +
-        waveAccumTex.sample(linearClamp, in.uv + float2( r1.x, -r1.y)).rg +
-        waveAccumTex.sample(linearClamp, in.uv + float2(-r1.x, -r1.y)).rg;
+    // 4 cardinal + 4 diagonal neighbor samples for both gradient estimation & clean tent anti-aliasing
+    float2 cE  = waveAccumTex.sample(linearClamp, in.uv + float2( r1.x,  0.0)).rg;
+    float2 cW  = waveAccumTex.sample(linearClamp, in.uv + float2(-r1.x,  0.0)).rg;
+    float2 cS  = waveAccumTex.sample(linearClamp, in.uv + float2( 0.0,  r1.y)).rg;
+    float2 cN  = waveAccumTex.sample(linearClamp, in.uv + float2( 0.0, -r1.y)).rg;
 
-    float2 outerCard =
+    float2 r1d = r1 * 0.70710678;
+    float2 cSE = waveAccumTex.sample(linearClamp, in.uv + float2( r1d.x,  r1d.y)).rg;
+    float2 cSW = waveAccumTex.sample(linearClamp, in.uv + float2(-r1d.x,  r1d.y)).rg;
+    float2 cNE = waveAccumTex.sample(linearClamp, in.uv + float2( r1d.x, -r1d.y)).rg;
+    float2 cNW = waveAccumTex.sample(linearClamp, in.uv + float2(-r1d.x, -r1d.y)).rg;
+
+    // Compute local wave luminance gradient -> derive contour tangent direction `tangentDir` for edge AA!
+    float lE = cE.x + cE.y, lW = cW.x + cW.y, lS = cS.x + cS.y, lN = cN.x + cN.y;
+    float lSE = cSE.x + cSE.y, lSW = cSW.x + cSW.y, lNE = cNE.x + cNE.y, lNW = cNW.x + cNW.y;
+
+    float gx = (lE - lW) * 0.5 + (lSE + lNE - lSW - lNW) * 0.25;
+    float gy = (lS - lN) * 0.5 + (lSE + lSW - lNE - lNW) * 0.25;
+    float2 grad = float2(gx, gy);
+    float gradLen = length(grad);
+    float2 nrmDir = (gradLen > 1e-5) ? (grad / gradLen) : float2(0.0, 1.0);
+    // Tangent runs strictly ALONG the wave border (smoothing any staircase jaggies without blurring across the rim!)
+    float2 tangentDir = float2(-nrmDir.y, nrmDir.x);
+
+    float2 tanStep1 = tangentDir * px * (1.25 * resScale);
+    float2 tanStep2 = tangentDir * px * (2.50 * resScale);
+    float2 tP1 = waveAccumTex.sample(linearClamp, in.uv + tanStep1).rg;
+    float2 tN1 = waveAccumTex.sample(linearClamp, in.uv - tanStep1).rg;
+    float2 tP2 = waveAccumTex.sample(linearClamp, in.uv + tanStep2).rg;
+    float2 tN2 = waveAccumTex.sample(linearClamp, in.uv - tanStep2).rg;
+
+    // 5-tap tangent-aligned anti-aliased signal (sharp across the edge, ultra-smooth along the curve!)
+    float2 tangentAA = c0 * 0.40 + (tP1 + tN1) * 0.22 + (tP2 + tN2) * 0.08;
+
+    // Gentle isotropic cushion (`softTent` + compact outer ring) for PS3 `LinesEdge.fpo` feel without over-blurring
+    float2 outerRing =
         waveAccumTex.sample(linearClamp, in.uv + float2( r2.x,  0.0)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2(-r2.x,  0.0)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0,  r2.y)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0, -r2.y)).rg;
 
-    float2 r2d = r2 * 0.70710678;
-    float2 outerDiag =
-        waveAccumTex.sample(linearClamp, in.uv + float2( r2d.x,  r2d.y)).rg +
-        waveAccumTex.sample(linearClamp, in.uv + float2(-r2d.x,  r2d.y)).rg +
-        waveAccumTex.sample(linearClamp, in.uv + float2( r2d.x, -r2d.y)).rg +
-        waveAccumTex.sample(linearClamp, in.uv + float2(-r2d.x, -r2d.y)).rg;
+    float2 crispBase = mix(c0, (c0 * 0.44 + (cE + cW + cS + cN) * 0.09 + (cSE + cSW + cNE + cNW) * 0.05), 0.52);
+    float2 edgeCushion = tangentAA * 0.68 + ((cE + cW + cS + cN) * 0.14 + outerRing * 0.11) * 0.32;
 
-    float2 softWave = c0 * 0.26 + inner * 0.115 + outerCard * 0.045 + outerDiag * 0.025;
-    float2 wideBlur = inner * 0.14 + outerCard * 0.065 + outerDiag * 0.045;
-    float edgeJump = length(c0 - wideBlur);
-    float2 w = max(mix(softWave, wideBlur, smoothstep(0.01, 0.18, edgeJump) * 0.42), 0.0);
+    float edgeFactor = smoothstep(0.006, 0.095, gradLen);
+    float2 w = max(mix(crispBase, edgeCushion, edgeFactor * 0.88), 0.0);
 
     // Sample the rendered background (`bgTex`) both locally and smoothly across the horizon so the translucent
     // silk-glass wave inherits a pastel/medium-tinted version of the background hue:
@@ -766,7 +794,7 @@ fragment float4 composite_tonemap_fragment(
     //   H2.xyz = rsqrt(H4.xyz + 1.0)
     //   H3.xyz = max(_Glare * _GlareWeight - _Threshold, 0.0)
     //   R0.xyz = H0.xyz * H2.xyz + H3.xyz
-    float2 ts = p.texelSize * 1.15;
+    float2 ts = p.texelSize * 0.85;
     float3 sC  = hdrScene.sample(linearClamp, in.uv).rgb;
     float3 sN  = hdrScene.sample(linearClamp, in.uv + float2( 0.0, -ts.y)).rgb;
     float3 sS  = hdrScene.sample(linearClamp, in.uv + float2( 0.0,  ts.y)).rgb;
@@ -777,12 +805,12 @@ fragment float4 composite_tonemap_fragment(
     float3 sSW = hdrScene.sample(linearClamp, in.uv + float2(-ts.x,  ts.y)).rgb;
     float3 sSE = hdrScene.sample(linearClamp, in.uv + float2( ts.x,  ts.y)).rgb;
 
-    // Exact PS3 `LinesEdge.fpo` `[0x0f0..0x2e0]` 3x3 bilinear tent kernel `[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`
-    // gives outer wave edges a soft optical fade into the background while keeping interior highlights clean!
+    // Exact PS3 `LinesEdge.fpo` `[0x0f0..0x2e0]` 3x3 bilinear tent AA filter `[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`
+    // cleanly anti-aliases silhouette contrast without blurring interior wave gloss!
     float3 tent = sC * 0.25 + (sN + sS + sW + sE) * 0.125 + (sNW + sNE + sSW + sSE) * 0.0625;
     float3 edgeDiff = abs(sC - tent);
     float edgeContrast = max(edgeDiff.r, max(edgeDiff.g, edgeDiff.b));
-    float edgeSoftness = smoothstep(0.010, 0.20, edgeContrast) * 0.62;
+    float edgeSoftness = smoothstep(0.012, 0.22, edgeContrast) * 0.45;
     float3 scene = mix(sC, tent, edgeSoftness);
 
     float3 h4 = max(scene * p.exposure, 0.0);

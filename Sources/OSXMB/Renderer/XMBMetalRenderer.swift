@@ -164,10 +164,10 @@ public final class XMBSharedGPUCore {
         repeatDesc.tAddressMode = .repeat
         self.linearRepeatSampler = dev.makeSamplerState(descriptor: repeatDesc)!
 
-        // Build Pipelines (with hardware 4x MSAA on the HDR scene pass for razor-free wave silhouette anti-aliasing!)
+        // Build Pipelines (with hardware 8x MSAA — or 4x fallback — on the wave pass for ultra-smooth silhouette AA!)
         let hdrFormat: MTLPixelFormat = .rgba16Float
         let displayFormat: MTLPixelFormat = .bgra8Unorm
-        let msaaSamples: Int = dev.supportsTextureSampleCount(4) ? 4 : (dev.supportsTextureSampleCount(2) ? 2 : 1)
+        let msaaSamples: Int = dev.supportsTextureSampleCount(8) ? 8 : (dev.supportsTextureSampleCount(4) ? 4 : (dev.supportsTextureSampleCount(2) ? 2 : 1))
         self.hdrSampleCount = msaaSamples
 
         func makePipe(
@@ -175,12 +175,16 @@ public final class XMBSharedGPUCore {
             fragment: String,
             colorFormat: MTLPixelFormat,
             additive: Bool = false,
-            sampleCount: Int = 1
+            sampleCount: Int = 1,
+            perSampleShading: Bool = false
         ) -> MTLRenderPipelineState? {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = library.makeFunction(name: vertex)
             desc.fragmentFunction = library.makeFunction(name: fragment)
             desc.rasterSampleCount = sampleCount
+            if perSampleShading && sampleCount > 1 {
+                desc.inputPrimitiveTopology = .triangle
+            }
             desc.colorAttachments[0].pixelFormat = colorFormat
             if additive {
                 // Exact PS3 additive energy accumulation for silk waves & bokeh particles!
@@ -196,7 +200,7 @@ public final class XMBSharedGPUCore {
         }
 
         guard let bgPipe = makePipe(vertex: "fs_quad_vertex", fragment: "background_fragment", colorFormat: hdrFormat),
-              let wvPipe = makePipe(vertex: "wave_vertex", fragment: "wave_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples),
+              let wvPipe = makePipe(vertex: "wave_vertex", fragment: "wave_fragment", colorFormat: hdrFormat, additive: true, sampleCount: msaaSamples, perSampleShading: true),
               let wcPipe = makePipe(vertex: "fs_quad_vertex", fragment: "wave_only_composite_fragment", colorFormat: hdrFormat, additive: true),
               let ptPipe = makePipe(vertex: "particle_vertex", fragment: "particle_fragment", colorFormat: hdrFormat, additive: true),
               let glPipe = makePipe(vertex: "fs_quad_vertex", fragment: "glare_extract_fragment", colorFormat: hdrFormat),
@@ -248,7 +252,8 @@ public final class XMBSharedGPUCore {
         self.pointTex = loadTex("textures/particles/point.png")
 
         // Initialize Spline & Particle simulators + triple-buffered dynamic Metal buffers
-        self.splineSim = XMBSplineSimulator(numU: 320, numV: 160)
+        // Higher longitudinal & cross-ribbon tessellation (`448 × 192` per layer) makes silhouette arcs ultra-smooth!
+        self.splineSim = XMBSplineSimulator(numU: 448, numV: 192)
         self.particleSim = XMBParticleSystem(maxParticles: 900)
 
         let idxBytes = splineSim.indices.count * MemoryLayout<UInt32>.stride
