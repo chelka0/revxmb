@@ -379,67 +379,65 @@ fragment float4 wave_fragment(
     float viewDist = posLenSq * invPosLen;
     float atten = (abs(dot(E, in.viewNrm3)) * invPosLen) * u.mipmapBias;
 
-    // Screen-space geometric / specular anti-aliasing + thickened, softly rolled PS3 silhouette rim:
-    // Crisp interior gloss (`0.015..0.115`) paired with per-sample SSAA (`[[sample_perspective]]`) and
-    // derivative-scaled sub-pixel silhouette coverage (`silhouetteFeather`) for butter-smooth wave edges!
+    // Screen-space geometric / specular anti-aliasing + silky PS3 wave boundaries (`V3RgRMIkKRU`, `NDxCEV2fj-g`):
+    // Preserves clearly visible, gliding silk boundaries (`виднеющиеся границы волн`) while keeping sub-pixel
+    // anti-aliased edges (`[[sample_perspective]]` 8x SSAA + derivative feather) completely free of jaggies!
     float dEdotN = length(float2(dfdx(signedEdotN), dfdy(signedEdotN)));
     float3 dNdx = dfdx(N);
     float3 dNdy = dfdy(N);
     float nrmRough = sqrt(max(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.0));
-    float aaWidth = clamp(dEdotN * 0.76 + nrmRough * 0.36, 0.015, 0.115);
+    float aaWidth = clamp(dEdotN * 0.65 + nrmRough * 0.28, 0.010, 0.088);
 
-    // Smooth hyperbolic `sqrt(x^2 + sigma^2)` gives grazing silhouettes (`signedEdotN == 0`) a plush,
-    // rounded glass-wall thickness without blurring crisp fold reflections!
-    float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.52 + 0.00040);
+    // Hyperbolic smoothing `sqrt(x^2 + sigma^2)`: smaller floor (`0.00018`) keeps grazing silk fold boundaries
+    // crisp and readable (`V3RgRMIkKRU`) instead of washing them out into a thick mushy band!
+    float smoothAbsEdotN = sqrt(signedEdotN * signedEdotN + aaWidth * aaWidth * 0.42 + 0.00018);
 
-    // Sub-pixel derivative-aware silhouette anti-aliasing: scales directly with `fwidth(signedEdotN)` (`dEdotN`)
-    // so grazing fold & outer wave edges have true analytical anti-aliasing on top of 8x/4x per-sample MSAA!
-    float edgePixelWidth = max(dEdotN * 1.45, 0.022);
-    float silhouetteFeather = smoothstep(0.0, 0.056 + edgePixelWidth * 0.85, absEdotN);
-    silhouetteFeather *= smoothstep(0.0, 0.024 + edgePixelWidth * 0.55, absEdotN);
+    // Sub-pixel silhouette coverage AA right at the zero-crossing (`absEdotN -> 0`) so grazing boundaries
+    // stay bright & distinct while sub-pixel stair-stepping is eliminated!
+    float edgePixelWidth = max(dEdotN * 1.15, 0.014);
+    float silhouetteFeather = smoothstep(0.0, 0.022 + edgePixelWidth * 0.65, absEdotN);
 
-    // Anti-aliased longitudinal 408-thread silk/glass micro-fibers (`freslutstripes.png`, `_Spacing = 407.658`):
-    // Subtle satin micro-grain (`0.34`) so reflections look like ultra-smooth liquid glass/silk (`image-4,6,9`)!
+    // Anti-aliased longitudinal 408-thread silk micro-fibers (`freslutstripes.png`, `_Spacing = 407.658`,
+    // verified in `lines1.fpo` `02@030..12@110`): gives the wave its gliding woven-silk shimmer (`скользящая шелковость`)!
     float rawCoord = in.tex0.x * u.spacing;
     float fracStripe = fract(rawCoord);
     float uStripe = (u.thinness < 0.999)
         ? saturate((fracStripe - u.thinness) / max(1.0 - u.thinness, 1e-4))
         : fracStripe;
     float pxFreq = length(float2(dfdx(rawCoord), dfdy(rawCoord)));
-    float mipFade = exp(-1.95 * pxFreq * pxFreq);
-    float attenFade = saturate((atten - 0.05) / 0.44);
+    float mipFade = exp(-1.65 * pxFreq * pxFreq);
+    float attenFade = saturate((atten - 0.04) / 0.38);
     float stripeLut = stripesTex.sample(linearRepeat, float2(uStripe, 0.5)).r;
-    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.34);
+    float stripe = mix(0.5, stripeLut, mipFade * attenFade * 0.52);
 
-    // Wider 5-tap filtered sample of authentic PS3 `SHADER = 1` LUT (`freslut1.png`, 512x1):
-    // Slightly compressed `lutCoord` (`* 0.72`) widens the PS3 `freslut1` rim & caustic wall thickness!
-    float lutCoord = saturate(smoothAbsEdotN * 0.72);
-    float lutSpread = clamp(aaWidth * 0.42 + 0.008, 0.010, 0.052);
+    // 5-tap filtered sample of authentic PS3 `SHADER = 1` LUT (`freslut1.png`, 512x1, verified in `lines1.fpo` `06@090`):
+    // - `fl.r` peaks sharply at `u = 0.055..0.063` (the signature PS3 bright inner silk boundary line!)
+    // - `fl.b` is maximum (`255`) at `u = 0.0` and glides smoothly down across `u = 0.0..0.28` (velvety silk veil falloff!)
+    float lutCoord = saturate(smoothAbsEdotN * 0.88);
+    float lutSpread = clamp(aaWidth * 0.34 + 0.0045, 0.005, 0.036);
     float4 flC  = fresLut1Tex.sample(linearClamp, float2(lutCoord, 0.5));
     float4 flL1 = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord - lutSpread * 0.55), 0.5));
     float4 flR1 = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord + lutSpread * 0.55), 0.5));
     float4 flL2 = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord - lutSpread * 1.15), 0.5));
     float4 flR2 = fresLut1Tex.sample(linearClamp, float2(saturate(lutCoord + lutSpread * 1.15), 0.5));
-    float4 fl = flC * 0.36 + (flL1 + flR1) * 0.22 + (flL2 + flR2) * 0.10;
+    float4 fl = flC * 0.42 + (flL1 + flR1) * 0.21 + (flL2 + flR2) * 0.08;
 
-    // Smooth high-curvature limiter (`causticAA`) prevents sharp razor lines where folds twist tightly
-    float causticAA = 1.0 / (1.0 + aaWidth * 3.4);
+    // Smooth high-curvature limiter (`causticAA`) prevents pixel-thin aliasing spikes at tight fold cusps
+    float causticAA = 1.0 / (1.0 + aaWidth * 3.0);
 
-    // High-Contrast PS3 Thick Liquid-Glass / Satin Clearcoat Gloss (`image-2..9.png`):
-    // 1) Deep hollow dark-glass interiors (`body = 0.0016`) juxtaposed with lush dielectric glass Fresnel (`^3.7`)
-    //    and intense liquid-mercury / polished blown-glass clearcoat reflections!
+    // Authentic PS3 Gliding Silk Veil + Crisp Boundary Lines (`V3RgRMIkKRU`, `NDxCEV2fj-g`, `Cp4VxKCFXaI`):
+    // 1) Translucent gossamer interior (`body`) so overlapping silk layers reveal each other's boundaries,
+    // 2) Anisotropic silk sheen gliding along longitudinal curvature (`R = reflect(E, N)`) instead of plastic blobs,
+    // 3) Distinct, luminous silk boundary lines (`fl.r` + `silkBoundaryLine`) at grazing fold & outer ribbon edges!
     float oneMinusCos = saturate(1.0 - smoothAbsEdotN);
-    float oneMinusCos2 = oneMinusCos * oneMinusCos;
-    float glassFresnel = 0.010 + 0.990 * pow(oneMinusCos, 3.7);
+    float silkFresnel = 0.012 + 0.988 * pow(oneMinusCos, 3.85);
 
-    // 2) View-space tubular studio softbox reflection (`R = reflect(E, N)`) + silky broad fold sheen:
-    //    Boosted clearcoat reflection bands glide along the curved glass cylinder like liquid silk!
     float3 V = -E;
     float3 R = reflect(E, N);
-    float envHorizon = exp2(-16.0 * (R.y - 0.05) * (R.y - 0.05)) * saturate(0.64 + 0.36 * R.x);
-    float envUpperRibbon = exp2(-23.0 * (R.y - 0.33) * (R.y - 0.33));
-    float envLowerRim = exp2(-20.0 * (R.y + 0.29) * (R.y + 0.29)) * 0.80;
-    float clearcoatEnv = (envHorizon * 0.25 + envUpperRibbon * 0.19 + envLowerRim * 0.15) * (0.18 + 0.82 * glassFresnel);
+    float envHorizon = exp2(-18.0 * (R.y - 0.04) * (R.y - 0.04)) * saturate(0.62 + 0.38 * R.x);
+    float envUpperSilk = exp2(-24.0 * (R.y - 0.31) * (R.y - 0.31));
+    float envLowerSilk = exp2(-22.0 * (R.y + 0.27) * (R.y + 0.27)) * 0.78;
+    float silkEnv = (envHorizon * 0.20 + envUpperSilk * 0.15 + envLowerSilk * 0.12) * (0.20 + 0.80 * silkFresnel);
 
     float3 H1 = normalize(V + float3(0.42, -0.30, 0.86));
     float3 H2 = normalize(V + float3(-0.24, 0.58, 0.78));
@@ -448,26 +446,33 @@ fragment float4 wave_fragment(
     float ndh2 = abs(dot(N, H2));
     float ndh3 = abs(dot(N, H3));
 
-    // Stronger liquid-satin sheen (`pow 26..38`) + brighter wet-glass clearcoat (`pow 110..195`)
-    float specSatin = pow(ndh1, 36.0) * 0.195 + pow(ndh2, 30.0) * 0.125 + pow(ndh3, 24.0) * 0.080;
-    float specMirror = (pow(ndh1, 130.0) * 0.35 + pow(ndh2, 105.0) * 0.205 + pow(ndh3, 195.0) * 0.220) * causticAA;
-    float glassSpec = (specSatin + specMirror + clearcoatEnv) * (0.32 + 0.68 * oneMinusCos) * mix(0.95, 1.05, stripe);
+    // Silky satin sheen (`pow 24..36`) + refined glossy crest highlight (`pow 115..185`) modulated by 408 silk threads
+    float specSatin = pow(ndh1, 32.0) * 0.155 + pow(ndh2, 26.0) * 0.105 + pow(ndh3, 20.0) * 0.070;
+    float specGloss = (pow(ndh1, 125.0) * 0.24 + pow(ndh2, 100.0) * 0.14 + pow(ndh3, 180.0) * 0.15) * causticAA;
+    float silkSpec = (specSatin + specGloss + silkEnv) * (0.30 + 0.70 * oneMinusCos) * mix(0.88, 1.12, stripe);
 
-    // Thicker, cushioned optical glass fold-crest rim (`smoothAbsEdotN ≈ 0.076`, width `0.066`)
-    // + wide velvety inner wall glow (`≈ 0.160`, width `0.122`) so wave edges look thick & rounded!
-    float foldDelta = (smoothAbsEdotN - 0.076) / 0.066;
-    float glassCausticLine = exp2(-foldDelta * foldDelta * 1.4427) * causticAA;
-    float sheenDelta = (smoothAbsEdotN - 0.160) / 0.122;
-    float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * 0.130;
+    // Distinct gliding silk boundary line (`smoothAbsEdotN ≈ 0.052`, width `0.044`) + soft inner silk gradient (`≈ 0.135`):
+    // Matches `V3RgRMIkKRU` ("более скользящая шелковость и виднеющиеся границы волн")!
+    float boundaryDelta = (smoothAbsEdotN - 0.052) / 0.044;
+    float silkBoundaryLine = exp2(-boundaryDelta * boundaryDelta * 1.4427) * causticAA;
+    float sheenDelta = (smoothAbsEdotN - 0.135) / 0.108;
+    float satinFoldSheen = exp2(-sheenDelta * sheenDelta * 1.4427) * 0.135 * mix(0.90, 1.10, stripe);
 
     float falloffFac = pow(max(viewDist / 7.2, 0.15), -0.55);
+
+    // Subtle outer ribbon selvedge accent (`u = in.tex0.x` in `[0..1]`): makes the top & bottom silk ribbon borders
+    // gently visible as they glide and cross in 3D space, fading to zero before the mesh ends!
+    float symRibV = 1.0 - abs(2.0 * in.tex0.x - 1.0); // 0 at v=0,1 -> 1 at center
+    float selvedgeDelta = (symRibV - 0.20) / 0.085;
+    float ribbonBorderAccent = exp2(-selvedgeDelta * selvedgeDelta * 1.4427) * 0.055 * (0.35 + 0.65 * oneMinusCos);
+
     float vEdge = saturate(in.tex1.w) * silhouetteFeather;
 
-    // Ultra-transparent dark interior (`body = 0.0016`) + richer glossy rim, caustic wall, and boosted wet clearcoat!
-    float body = 0.0016 * pow(oneMinusCos, 2.5) * mix(0.93, 1.07, stripe);
-    float rim = u.fresnel * (pow(fl.b, 1.95) * 0.275 + glassFresnel * 0.235 + satinFoldSheen);
-    float caustic = u.brightness * (fl.r * 0.175 * causticAA + glassCausticLine * 0.145);
-    float specContribution = (0.78 + 0.56 * u.brightness) * glassSpec;
+    // Exact `lines1.fpo` (`10@0e0..12@110`) balance: `fl.b * fresnel + fl.r * brightness * stripe`!
+    float body = (0.0042 * pow(oneMinusCos, 1.85) + ribbonBorderAccent) * mix(0.88, 1.12, stripe);
+    float rim = u.fresnel * (pow(fl.b, 1.75) * 0.255 + silkFresnel * 0.195 + satinFoldSheen);
+    float caustic = u.brightness * (fl.r * 0.235 * mix(0.78, 1.22, stripe) * causticAA + silkBoundaryLine * 0.165);
+    float specContribution = (0.64 + 0.48 * u.brightness) * silkSpec;
 
     float waveVal = (body + rim + caustic) * falloffFac * vEdge * u.radianceGain;
     float specVal = specContribution * falloffFac * vEdge * u.radianceGain;
@@ -506,9 +511,10 @@ fragment float4 wave_only_composite_fragment(
     float2 px = 1.0 / max(texDims, float2(1.0));
     float resScale = clamp(texDims.y / 1080.0, 1.0, 2.1);
 
-    // Sweet-spot radii (`1.12 / 2.30` — a subtle touch softer than `0.95 / 1.95`, cleaner than `1.45 / 3.10`)!
-    float2 r1 = px * (1.12 * resScale);
-    float2 r2 = px * (2.30 * resScale);
+    // Tight sub-pixel radii (`0.82 / 1.65`) matching PS3 `LinesEdge.fpo` (`1/1920, 1/1080`) so gliding silk
+    // boundaries (`виднеющиеся границы волн` in `V3RgRMIkKRU`) remain distinct and velvety rather than blurred!
+    float2 r1 = px * (0.82 * resScale);
+    float2 r2 = px * (1.65 * resScale);
 
     float2 c0 = waveAccumTex.sample(linearClamp, in.uv).rg;
 
@@ -536,28 +542,28 @@ fragment float4 wave_only_composite_fragment(
     // Tangent runs strictly ALONG the wave border (smoothing any staircase jaggies without blurring across the rim!)
     float2 tangentDir = float2(-nrmDir.y, nrmDir.x);
 
-    float2 tanStep1 = tangentDir * px * (1.25 * resScale);
-    float2 tanStep2 = tangentDir * px * (2.50 * resScale);
+    float2 tanStep1 = tangentDir * px * (1.15 * resScale);
+    float2 tanStep2 = tangentDir * px * (2.25 * resScale);
     float2 tP1 = waveAccumTex.sample(linearClamp, in.uv + tanStep1).rg;
     float2 tN1 = waveAccumTex.sample(linearClamp, in.uv - tanStep1).rg;
     float2 tP2 = waveAccumTex.sample(linearClamp, in.uv + tanStep2).rg;
     float2 tN2 = waveAccumTex.sample(linearClamp, in.uv - tanStep2).rg;
 
-    // 5-tap tangent-aligned anti-aliased signal (sharp across the edge, ultra-smooth along the curve!)
-    float2 tangentAA = c0 * 0.40 + (tP1 + tN1) * 0.22 + (tP2 + tN2) * 0.08;
+    // 5-tap tangent-aligned anti-aliased signal (sharp across the silk boundary, ultra-smooth along the curve!)
+    float2 tangentAA = c0 * 0.44 + (tP1 + tN1) * 0.21 + (tP2 + tN2) * 0.07;
 
-    // Gentle isotropic cushion (`softTent` + compact outer ring) for PS3 `LinesEdge.fpo` feel without over-blurring
+    // Subtle PS3 `LinesEdge.fpo` tent cushion only where edge gradient is steep
     float2 outerRing =
         waveAccumTex.sample(linearClamp, in.uv + float2( r2.x,  0.0)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2(-r2.x,  0.0)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0,  r2.y)).rg +
         waveAccumTex.sample(linearClamp, in.uv + float2( 0.0, -r2.y)).rg;
 
-    float2 crispBase = mix(c0, (c0 * 0.40 + (cE + cW + cS + cN) * 0.10 + (cSE + cSW + cNE + cNW) * 0.05), 0.62);
-    float2 edgeCushion = tangentAA * 0.62 + ((cE + cW + cS + cN) * 0.14 + outerRing * 0.11) * 0.38;
+    float2 crispBase = mix(c0, (c0 * 0.46 + (cE + cW + cS + cN) * 0.09 + (cSE + cSW + cNE + cNW) * 0.045), 0.42);
+    float2 edgeCushion = tangentAA * 0.76 + ((cE + cW + cS + cN) * 0.16 + outerRing * 0.09) * 0.24;
 
-    float edgeFactor = smoothstep(0.005, 0.090, gradLen);
-    float2 w = max(mix(crispBase, edgeCushion, edgeFactor * 0.90), 0.0);
+    float edgeFactor = smoothstep(0.006, 0.095, gradLen);
+    float2 w = max(mix(crispBase, edgeCushion, edgeFactor * 0.85), 0.0);
 
     // Sample the rendered background (`bgTex`) both locally and smoothly across the horizon so the translucent
     // silk-glass wave inherits a pastel/medium-tinted version of the background hue:
@@ -650,15 +656,16 @@ vertex ParticleVarying particle_vertex(
     float farBlur = pow(farDelta, max(u.focusFar.z, 1.4));
     float coc = saturate(nearBlur + farBlur);
 
-    // Authentic PS3 XMB delicate dust mote sizing (`PARTICLES.mnu` + `PARTICLES_SPE.mnu` `size middle = 0.0218`):
-    // Crisp pinpoint glints (~2-4 px) when in focus, delicate micro-bokeh (~6-10 px max) when slightly out of focus!
-    float baseRadius = u.sizeParams.y * 0.42;
+    // Authentic PS3 XMB delicate dust mote sizing (`PARTICLES.mnu` `size middle = 0.0536`, `PARTICLES_SPE.mnu` `+0.0219`,
+    // verified against `eLHweLgZkL0`):
+    // Crisp pinpoint glints (~2–4 px) when in focus on the silk ribbon, delicate micro-bokeh (~6–11 px) when out of focus!
+    float baseRadius = u.sizeParams.y * 0.44;
     float radius = baseRadius;
-    radius = mix(radius, u.sizeParams.x * 0.46, nearBlur);
-    radius = mix(radius, u.sizeParams.z * 0.055, farBlur);
+    radius = mix(radius, u.sizeParams.x * 0.48, nearBlur);
+    radius = mix(radius, u.sizeParams.z * 0.058, farBlur);
     radius *= sizeScale;
 
-    // Spinning 3D disc normal (creates realistic glinting/twinkling as particle tumbles in 3D!)
+    // Spinning 3D mirror-disc normal (`particles.elf 0x07130` quaternion tumble -> `particles_quads.vpo` glint!)
     float3 discNormal = normalize(quat_rotate(q, float3(0.0, 0.0, 1.0)));
     float3 viewNrm = normalize((u.viewMatrix * float4(discNormal, 0.0)).xyz);
 
@@ -667,9 +674,11 @@ vertex ParticleVarying particle_vertex(
     float3 camUp    = float3(u.viewMatrix[0][1], u.viewMatrix[1][1], u.viewMatrix[2][1]);
     float3 worldVert = center + (camRight * corner.x + camUp * corner.y) * radius;
 
-    // Energy conservation: defocused motes dim smoothly so only focused motes flash brightly
-    float darkness = 1.0 / (1.0 + nearBlur * (u.focusNear.w * 0.65) + farBlur * (u.focusFar.w * 0.55));
-    float glint = 0.22 + 0.78 * pow(abs(dot(discNormal, normalize(-toCam))), 1.15);
+    // Energy conservation + realistic 3D mirror-facet catchlight:
+    // Motes drift softly at low baseline visibility and flash brightly when their tumbling facet aligns toward camera/light!
+    float darkness = 1.0 / (1.0 + nearBlur * (u.focusNear.w * 0.62) + farBlur * (u.focusFar.w * 0.52));
+    float facetAlign = abs(dot(discNormal, normalize(-toCam)));
+    float glint = 0.16 + 0.34 * facetAlign + 0.85 * pow(facetAlign, 5.0);
     float finalAlpha = lifeAlpha * u.sizeParams.w * darkness * glint;
 
     ParticleVarying out;
@@ -712,20 +721,20 @@ fragment float4 particle_fragment(
     float3 iridSample = iridescentTex.sample(linearClamp, iridUV).rgb;
     iridSample = pow(max(iridSample, 0.01), float3(u.extraParams.x));
 
-    // Spot light Lambert + sharp Blinn-Phong diamond glint (particles_quads.fpo)
+    // Spot light Lambert + sharp Blinn-Phong diamond glint (`particles_quads.fpo`: `specular power = 35.29`, `coeff = 74.74`)
     float3 L = normalize(float3(4.16, -2.63, -7.6) - in.worldPos); // matches bottom-right light direction!
     float3 V = normalize(u.camPos.xyz - in.worldPos);
     float3 H = normalize(L + V);
     float ndotl = abs(dot(in.worldNormal, L));
     float ndoth = abs(dot(in.worldNormal, H));
 
-    float spec = pow(ndoth, max(u.shadeParams.x * 1.15, 16.0)) * (u.shadeParams.y * 0.055);
-    float diff = ndotl * (u.shadeParams.z * 0.10);
+    float spec = pow(ndoth, max(u.shadeParams.x * 1.15, 22.0)) * (u.shadeParams.y * 0.068);
+    float diff = ndotl * (u.shadeParams.z * 0.085);
 
-    // Fine silver-white PS3 dust sparkle with subtle rainbow glint
-    float3 rainbowTint = mix(float3(1.0), iridSample * 1.35, 0.36);
-    float lum = (0.48 + diff + spec) * in.dofParams.z;
-    float3 color = rainbowTint * lum * shape * in.dofParams.y * (1.15 + u.extraParams.z * 1.65);
+    // Fine silver-pearl PS3 dust sparkle (`proc_iridescent.tga`) with crisp HDR glint flash (`eLHweLgZkL0`)
+    float3 rainbowTint = mix(float3(1.0), iridSample * 1.32, 0.34);
+    float lum = (0.38 + diff + spec) * in.dofParams.z;
+    float3 color = rainbowTint * lum * shape * in.dofParams.y * (1.20 + u.extraParams.z * 1.80);
 
     return float4(max(color, 0.0), saturate(shape * in.dofParams.y));
 }

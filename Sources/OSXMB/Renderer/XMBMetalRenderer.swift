@@ -254,7 +254,7 @@ public final class XMBSharedGPUCore {
         // Initialize Spline & Particle simulators + triple-buffered dynamic Metal buffers
         // Higher longitudinal & cross-ribbon tessellation (`448 × 192` per layer) makes silhouette arcs ultra-smooth!
         self.splineSim = XMBSplineSimulator(numU: 448, numV: 192)
-        self.particleSim = XMBParticleSystem(maxParticles: 900)
+        self.particleSim = XMBParticleSystem(maxParticles: 960)
 
         let idxBytes = splineSim.indices.count * MemoryLayout<UInt32>.stride
         self.indexBuffer = dev.makeBuffer(bytes: splineSim.indices, length: idxBytes, options: .storageModeShared)!
