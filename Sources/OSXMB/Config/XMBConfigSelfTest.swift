@@ -1194,18 +1194,21 @@ public enum XMBConfigSelfTest {
         }
         """
         do {
+            // `makeLibrary` / `makeComputePipelineState` throw instead of returning nil, so they stay out of the guard
+            let library = try device.makeLibrary(source: source, options: nil)
+            guard let function = library.makeFunction(name: "osxmb_probe") else {
+                return "Metal probe: \(device.name) compiled the source but has no function osxmb_probe."
+            }
+            let pipeline = try device.makeComputePipelineState(function: function)
             guard let queue = device.makeCommandQueue(),
-                  let library = try device.makeLibrary(source: source, options: nil),
-                  let function = library.makeFunction(name: "osxmb_probe"),
-                  let pipeline = try device.makeComputePipelineState(function: function),
                   let buffer = device.makeBuffer(
                     length: 64 * MemoryLayout<SIMD4<Float>>.stride,
                     options: .storageModeShared
                   ),
                   let command = queue.makeCommandBuffer(),
                   let encoder = command.makeComputeCommandEncoder() else {
-                return "Metal probe: \(device.name) answered, but a queue / library / pipeline / buffer / encoder "
-                    + "could not be created."
+                return "Metal probe: \(device.name) answered, but a queue / buffer / command encoder could not be "
+                    + "created."
             }
             var scale = SIMD4<Float>(2.0, 2.0, 2.0, 2.0)
             encoder.setComputePipelineState(pipeline)
@@ -1225,7 +1228,7 @@ public enum XMBConfigSelfTest {
                 exact = false
             }
             let family = device.supportsFamily(.apple1) ? "apple1"
-                : (device.supportsFamily(.mac1) ? "mac1" : "other")
+                : (device.supportsFamily(.mac2) ? "mac2" : "other")
             let verdict = exact ? "a GPU surface evaluation can be verified here"
                 : "the GPU readback is wrong, so a GPU port stays unverifiable here"
             return "Metal probe: \(device.name) (\(device.isLowPower ? "integrated" : "discrete"), \(family), "
