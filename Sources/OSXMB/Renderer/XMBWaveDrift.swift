@@ -94,7 +94,7 @@ public enum XMBWaveDrift {
     /// Speed factor `elapsed` seconds into an event: 1 ± `strength` at the plateau.
     public static func factor(direction: Float, strength: Float, elapsed: TimeInterval) -> Float {
         let limitedStrength = min(max(strength, 0.0), maxStrength)
-        let limitedDirection = direction < 0.0 ? -1.0 : 1.0
+        let limitedDirection: Float = direction < 0.0 ? -1.0 : 1.0
         return 1.0 + limitedDirection * limitedStrength * envelope(elapsed: elapsed)
     }
 
