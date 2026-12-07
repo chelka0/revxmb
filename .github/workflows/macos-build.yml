@@ -56,8 +56,10 @@ jobs:
           presets = json.loads((app / "Resources/Resources/presets.json").read_text())
           assert len(presets["overrides"]) == 17, "Expected 17 PS3 overrides"
           pngs = list((app / "Resources/Resources/textures").rglob("*.png"))
-          assert len(pngs) == 33, f"Expected 33 PNG textures, got {len(pngs)}"
-          print(f"Verified OSXMB.app bundle: binary + Info.plist + XMBShaders.msl + 17 presets + {len(pngs)} PNG textures.")
+          assert len(pngs) == 35, f"Expected 35 PNG textures, got {len(pngs)}"
+          for glow in ("light_up.png", "light_down.png"):
+              assert (app / "Resources/Resources/textures/glow" / glow).is_file(), f"Missing day-wallpaper glow {glow}"
+          print(f"Verified OSXMB.app bundle: binary + Info.plist + XMBShaders.msl + 17 presets + {len(pngs)} PNG textures (2 day glows).")
           PY
           swift - <<'SWIFT' 2>&1 | tee -a build.log
           import Foundation

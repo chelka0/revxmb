@@ -113,6 +113,8 @@ public final class XMBSharedGPUCore {
     // Extracted PS3 Textures
     fileprivate let monthDayTextures: [MTLTexture]    // 01..12
     fileprivate let monthNightTextures: [MTLTexture]  // 01..12
+    fileprivate let glowTopTex: MTLTexture            // `light_up.png` over the top of the day textures (`XMBDayGlow`)
+    fileprivate let glowBottomTex: MTLTexture         // `light_down.png` over the bottom of the day textures
     fileprivate let fresLutTex: MTLTexture
     fileprivate let fresLut0Tex: MTLTexture
     fileprivate let fresLut1Tex: MTLTexture
@@ -289,6 +291,19 @@ public final class XMBSharedGPUCore {
         }
         self.monthDayTextures = dayTexs
         self.monthNightTextures = nightTexs
+
+        // Glows of the light (day) wallpapers; a missing file means no glow (transparent), never the white fallback
+        let transparent = XMBSharedGPUCore.makeSolidTexture(device: dev, rgba: [0, 0, 0, 0])
+        func loadGlow(_ relPath: String) -> MTLTexture {
+            if let dir = resDir,
+               let tex = XMBSharedGPUCore.loadPNGTexture(device: dev, url: dir.appendingPathComponent(relPath)) {
+                return tex
+            }
+            NSLog("[OSXMB] Missing glow \(relPath): day wallpapers are shown without it.")
+            return transparent
+        }
+        self.glowTopTex = loadGlow(XMBDayGlow.topResourcePath)
+        self.glowBottomTex = loadGlow(XMBDayGlow.bottomResourcePath)
         self.fresLutTex = loadTex("textures/lut/freslut.png")
         self.fresLut0Tex = loadTex("textures/lut/freslut0.png")
         self.fresLut1Tex = loadTex("textures/lut/freslut1.png")
@@ -734,6 +749,9 @@ public final class XMBMetalRenderer: NSObject, MTKViewDelegate {
             bgEnc.setFragmentTexture(core.monthNightTextures[bgState.month2 - 1], index: 3)
             // Previous background of the theme cross-fade (weight `tune.z`; never the pass's own target)
             bgEnc.setFragmentTexture(bgPreviousTex ?? core.noiseTex, index: 4)
+            // Glows of the light (day) wallpapers: top / bottom edge, stretched across the full width
+            bgEnc.setFragmentTexture(core.glowTopTex, index: 5)
+            bgEnc.setFragmentTexture(core.glowBottomTex, index: 6)
             bgEnc.setFragmentSamplerState(core.linearClampSampler, index: 0)
             bgEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             bgEnc.endEncoding()

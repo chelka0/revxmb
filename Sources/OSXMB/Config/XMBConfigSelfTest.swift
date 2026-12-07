@@ -298,8 +298,34 @@ public enum XMBConfigSelfTest {
                     check(false, "wallpaper \(wallpaper.id) theme decode threw: \(error.localizedDescription)")
                 }
             }
+
+            // The two glows of the light (day) wallpapers (`XMBDayGlow`): white with a faint alpha, bright along the
+            // top edge (`light_up`) / the bottom edge (`light_down`) and fading out toward the middle of the screen,
+            // where their shares of the height meet.
+            var glowNote = "day glows missing"
+            if let glows = XMBDayGlow.load(resources: resources) {
+                let top = Self.glowStats(glows.top)
+                let bottom = Self.glowStats(glows.bottom)
+                check(top.white && bottom.white, "day glows are not white with alpha (top \(top.white), bottom \(bottom.white))")
+                check(top.maxAlpha > 0 && top.maxAlpha < 128 && bottom.maxAlpha > 0 && bottom.maxAlpha < 128,
+                      "day glows are not faint: alpha up to \(top.maxAlpha) / \(bottom.maxAlpha) of 255")
+                check(top.firstRowMax > 0 && top.lastRowMax <= 2,
+                      "light_up is not bright along its top edge (rows \(top.firstRowMax) → \(top.lastRowMax))")
+                check(bottom.lastRowMax > 0 && bottom.firstRowMax <= 2,
+                      "light_down is not bright along its bottom edge (rows \(bottom.firstRowMax) → \(bottom.lastRowMax))")
+                let shares = XMBDayGlow.shares(topHeight: glows.top.height, bottomHeight: glows.bottom.height)
+                check(abs(shares.top + shares.bottom - 1.0) < 1e-12 && shares.top > 0.0 && shares.bottom > 0.0,
+                      "day glows do not tile the screen height: \(shares)")
+                glowNote = "day glows: light_up \(glows.top.width)×\(glows.top.height) over the top "
+                    + String(format: "%.0f %%", shares.top * 100.0)
+                    + ", light_down \(glows.bottom.width)×\(glows.bottom.height) over the bottom "
+                    + String(format: "%.0f %%", shares.bottom * 100.0)
+                    + " (full width), white, alpha ≤ \(max(top.maxAlpha, bottom.maxAlpha))/255"
+            } else {
+                check(false, "day glows missing: \(XMBDayGlow.topResourcePath), \(XMBDayGlow.bottomResourcePath)")
+            }
             wallpaperNote = "Wallpapers: \(loaded) of 24 original textures loaded (64×32), night ones flipped "
-                + "with the light part at the bottom: \(lightAtBottom) of 12."
+                + "with the light part at the bottom: \(lightAtBottom) of 12; \(glowNote)."
         } else {
             check(false, "resources directory not found: the 24 wallpapers cannot be checked")
         }
@@ -503,6 +529,37 @@ public enum XMBConfigSelfTest {
             print("  - \(failure)")
         }
         return false
+    }
+
+    /// Alpha of a glow image (premultiplied RGBA8): its maximum, the maxima of the first and the last row, and whether
+    /// every pixel is white (`r = g = b = a`, ±1 for rounding).
+    private static func glowStats(_ image: XMBPixelImage) -> (maxAlpha: Int, firstRowMax: Int, lastRowMax: Int, white: Bool) {
+        var maxAlpha = 0
+        var firstRowMax = 0
+        var lastRowMax = 0
+        var white = true
+        let stride = image.bytesPerRow
+        image.rgba.withUnsafeBufferPointer { px in
+            for y in 0..<image.height {
+                var rowMax = 0
+                for x in 0..<image.width {
+                    let i = y * stride + x * 4
+                    let a = Int(px[i + 3])
+                    if abs(Int(px[i]) - a) > 1 || abs(Int(px[i + 1]) - a) > 1 || abs(Int(px[i + 2]) - a) > 1 {
+                        white = false
+                    }
+                    rowMax = max(rowMax, a)
+                }
+                maxAlpha = max(maxAlpha, rowMax)
+                if y == 0 {
+                    firstRowMax = rowMax
+                }
+                if y == image.height - 1 {
+                    lastRowMax = rowMax
+                }
+            }
+        }
+        return (maxAlpha, firstRowMax, lastRowMax, white)
     }
 
     /// Byte-exact comparison of two arrays of plain floats (e.g. `PackedWaveVertex`: 12 floats, no padding).

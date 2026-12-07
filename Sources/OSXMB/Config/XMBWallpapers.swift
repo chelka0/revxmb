@@ -220,6 +220,37 @@ public final class XMBWallpaperThumbnails {
     }
 }
 
+// MARK: - Glows of the Light (Day) Wallpapers
+
+/// Two glows over the light (day) textures, supplied by the user: `light_up.png` along the top edge of the screen and
+/// `light_down.png` along the bottom edge. Both are white with alpha (≤ 56 / 255) and lie "over" the day texture
+/// (`glow.rgb + day · (1 − glow.a)`, premultiplied), so they fade in and out with it (`nightDayBlend`) and never touch
+/// the night textures, black presets (`vgrad` = 0) or the custom colour.
+/// Both span the full screen width — stretched horizontally to any resolution. Vertically each keeps its share of the
+/// frame the two strips were drawn for (1920 × 434 + 1920 × 770 ≈ 1920 × 1200, 16:10): the top one covers
+/// `434 / 1204` of the height, the bottom one the rest, so the composition is the same on every screen
+/// (`day_wallpaper_glow` in the shader computes the same shares from the texture heights).
+public enum XMBDayGlow {
+    public static let topResourcePath = "textures/glow/light_up.png"
+    public static let bottomResourcePath = "textures/glow/light_down.png"
+
+    /// Shares of the screen height covered by the top and the bottom glow (they tile the height exactly).
+    public static func shares(topHeight: Int, bottomHeight: Int) -> (top: Double, bottom: Double) {
+        let total = Double(max(topHeight + bottomHeight, 1))
+        return (Double(max(topHeight, 0)) / total, Double(max(bottomHeight, 0)) / total)
+    }
+
+    /// Decoded glows (premultiplied RGBA8, row 0 at the top), or `nil` if a file is missing.
+    public static func load(resources: URL?) -> (top: XMBPixelImage, bottom: XMBPixelImage)? {
+        guard let dir = resources,
+              let top = XMBWallpaperLoader.decodePNG(url: dir.appendingPathComponent(topResourcePath)),
+              let bottom = XMBWallpaperLoader.decodePNG(url: dir.appendingPathComponent(bottomResourcePath)) else {
+            return nil
+        }
+        return (top, bottom)
+    }
+}
+
 // MARK: - Which Textures Are On Screen
 
 /// What the background pass shows for a theme at a given moment (a pure function of the theme and the clock, so the

@@ -219,6 +219,37 @@ vertex FullscreenVarying fs_quad_vertex(
     return out;
 }
 
+// Glows of the light (day) wallpapers (`XMBDayGlow`): `light_up.png` along the top edge, `light_down.png` along the
+// bottom edge, white with alpha, laid "over" the day texture (premultiplied: `glow.rgb + day * (1 - glow.a)`).
+// Both span the full screen width (`uv.x`: stretched horizontally to any resolution); vertically each keeps its share
+// of the frame the two strips were drawn for (their heights tile the screen: 434 / 1204 at the top, 770 / 1204 at the
+// bottom), so the composition is the same on every screen.
+static float3 day_wallpaper_glow(
+    float3 day,
+    float2 uv,
+    texture2d<float> glowTop,
+    texture2d<float> glowBottom,
+    sampler linearClamp
+) {
+    float topHeight = float(glowTop.get_height());
+    float bottomHeight = float(glowBottom.get_height());
+    float total = max(topHeight + bottomHeight, 1.0);
+    float topShare = topHeight / total;
+    float bottomShare = bottomHeight / total;
+
+    float3 col = day;
+    if (uv.y < topShare) {
+        float4 glow = glowTop.sample(linearClamp, float2(uv.x, uv.y / max(topShare, 1e-4)));
+        col = glow.rgb + col * (1.0 - glow.a);
+    }
+    float bottomStart = 1.0 - bottomShare;
+    if (uv.y > bottomStart) {
+        float4 glow = glowBottom.sample(linearClamp, float2(uv.x, (uv.y - bottomStart) / max(bottomShare, 1e-4)));
+        col = glow.rgb + col * (1.0 - glow.a);
+    }
+    return col;
+}
+
 static float4 ps3_background_color(
     FullscreenVarying in,
     constant BackgroundUniforms &bg,
@@ -226,6 +257,8 @@ static float4 ps3_background_color(
     texture2d<float> monthDay2,
     texture2d<float> monthNight1,
     texture2d<float> monthNight2,
+    texture2d<float> glowTop,
+    texture2d<float> glowBottom,
     sampler linearClamp
 ) {
     float2 uv = in.uv;
@@ -286,7 +319,8 @@ static float4 ps3_background_color(
     // (`nightDayBlend`: 1 = day, 0 = night) and into the next month (`monthBlend`), with the exact quintic texel
     // smoothing of `back_colours0.fpo`. Night textures are flipped on load (`XMBWallpaperLoader`), so their light part
     // is at the bottom; day textures are uploaded unchanged. No relighting: one of the 24 variants
-    // (`XMBColorMode.wallpaper`) is exactly its texture (+ the configurator's `background.brightness/saturation`).
+    // (`XMBColorMode.wallpaper`) is exactly its texture (+ the configurator's `background.brightness/saturation`);
+    // the only addition is the user's two glows over the light (day) textures (`day_wallpaper_glow`).
     // Pure-black presets (`black` / `coldboot1`, where `vgrad` is `0,0,0`): fast-return pitch black!
     if (max(in.vgrad.r, max(in.vgrad.g, in.vgrad.b)) < 0.004) {
         return float4(0.0, 0.0, 0.0, 1.0);
@@ -295,6 +329,10 @@ static float4 ps3_background_color(
     float2 smoothUV = quintic_tex_uv(uv, float2(64.0, 32.0));
     float3 dayBase = mix(monthDay1.sample(linearClamp, smoothUV).rgb,
                          monthDay2.sample(linearClamp, smoothUV).rgb, bg.monthBlend);
+    // The light (day) wallpapers carry the user's glows; they fade with the day texture (`nightDayBlend`)
+    if (bg.nightDayBlend > 0.0) {
+        dayBase = day_wallpaper_glow(dayBase, uv, glowTop, glowBottom, linearClamp);
+    }
     float3 nightBase = mix(monthNight1.sample(linearClamp, smoothUV).rgb,
                            monthNight2.sample(linearClamp, smoothUV).rgb, bg.monthBlend);
 
@@ -313,9 +351,12 @@ fragment float4 background_fragment(
     texture2d<float> monthNight1 [[texture(2)]],
     texture2d<float> monthNight2 [[texture(3)]],
     texture2d<float> previousBackground [[texture(4)]],
+    texture2d<float> glowTop [[texture(5)]],
+    texture2d<float> glowBottom [[texture(6)]],
     sampler linearClamp [[sampler(0)]]
 ) {
-    float4 ps3 = ps3_background_color(in, bg, monthDay1, monthDay2, monthNight1, monthNight2, linearClamp);
+    float4 ps3 = ps3_background_color(in, bg, monthDay1, monthDay2, monthNight1, monthNight2, glowTop, glowBottom,
+                                      linearClamp);
     float3 col = apply_background_tune(ps3.rgb, bg.tune);
     float previousWeight = saturate(bg.tune.z);
     if (previousWeight > 0.0) {
