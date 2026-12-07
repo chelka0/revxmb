@@ -84,6 +84,16 @@ public final class XMBSplineSimulator {
     public var activeVertexCount: Int { vertices.count }
     public var activeIndexCount: Int { indices.count }
 
+    /// Projection constants of the console's frustum (`glFrustum`: 53°, near 0.1, far 1000, Metal clip z in `[0, w]`).
+    public struct SurfaceProjection {
+        /// Focal length in x (`ys / aspect`) and y (`(1 / tan(fov/2)) × zoom`).
+        public var scaleX: Float
+        public var scaleY: Float
+        /// `zFar / (zNear - zFar)` and `zNear × zFar / (zNear - zFar)`: clip z = `viewZ × zA + zB`, w = `-viewZ`.
+        public var zA: Float
+        public var zB: Float
+    }
+
     private struct SplineSample {
         var span: Int
         var w: SIMD4<Float>
@@ -123,6 +133,9 @@ public final class XMBSplineSimulator {
     private var rowCurves: [SIMD3<Float>]
     private var rowCurvesD: [SIMD3<Float>]
     private var shape = WaveShapeTuning()
+    /// The console's `glFrustum` constants of the last `updatePhysics` (the GPU kernel and the CPU evaluation
+    /// project with exactly these four numbers, so both paths agree). Meaningful after the first physics step.
+    private var projection = SurfaceProjection(scaleX: 0.0, scaleY: 0.0, zA: 0.0, zB: 0.0)
 
     public init(numU: Int = 512, numV: Int = 192) {
         let n = Self.gridSize
@@ -525,7 +538,11 @@ public final class XMBSplineSimulator {
 
     // MARK: - Frame Update
 
-    public func update(
+    /// Steps the firmware cloth physics and the projection for one frame and leaves the sheet's 361 view-space
+    /// control points in `viewCtrl`. The dense `513 × 193` surface is *not* built here: the renderer asks the GPU
+    /// for it (`XMBSurfaceGPU` — the CPU then pays only for the physics and a 5776-byte upload, §3.11),
+    /// or calls `update(...)` for the full CPU evaluation (fallback, self-test reference).
+    public func updatePhysics(
         time: Float,
         dt: Float,
         aspect: Float,
@@ -617,10 +634,40 @@ public final class XMBSplineSimulator {
         let zFar: Float = 1000.0
         let zA = zFar / (zNear - zFar)
         let zB = (zNear * zFar) / (zNear - zFar)
+        projection = SurfaceProjection(scaleX: xs, scaleY: ys, zA: zA, zB: zB)
+    }
 
-        // 5. Surface: curves along every control line first, then across the lines
+    /// Physics **and** the dense surface on the CPU, in one call: the fallback when no Metal device or no
+    /// `wave_surface` pipeline is available, and the reference the GPU kernel is verified against.
+    public func update(
+        time: Float,
+        dt: Float,
+        aspect: Float,
+        params: XMBResolvedParams,
+        ffdModeOverride: Int? = nil,
+        shape newShape: WaveShapeTuning = WaveShapeTuning()
+    ) {
+        updatePhysics(
+            time: time,
+            dt: dt,
+            aspect: aspect,
+            params: params,
+            ffdModeOverride: ffdModeOverride,
+            shape: newShape
+        )
+        evaluateSurfaceOnCPU()
+    }
+
+    /// 5. Surface: curves along every control line first, then across the lines (`513 × 193 = 99 009` vertices).
+    /// Called by `update(...)`; also the fallback of the GPU path when a compute encoder cannot be created.
+    public func evaluateSurfaceOnCPU() {
+        let n = Self.gridSize
         let cols = numU + 1
         let rows = numV + 1
+        let xs = projection.scaleX
+        let ys = projection.scaleY
+        let zA = projection.zA
+        let zB = projection.zB
         for line in 0..<n {
             let lineBase = line * n
             let outBase = line * cols
@@ -693,6 +740,172 @@ public final class XMBSplineSimulator {
             }
         }
     }
+
+    // MARK: - Sparse Surface Evaluation
+
+    /// Curve point and derivative along one control line at column sample `a`, starting at control point `k`:
+    /// the same four fetches and the same pairing of terms as `evaluateSurfaceOnCPU()`, so the two agree bit for bit.
+    private func lineCurve(
+        _ k: Int,
+        _ a: SplineSample,
+        _ p: inout SIMD3<Float>,
+        _ d: inout SIMD3<Float>
+    ) {
+        let c0 = viewCtrl[k]
+        let c1 = viewCtrl[k + 1]
+        let c2 = viewCtrl[k + 2]
+        let c3 = viewCtrl[k + 3]
+        let p01: SIMD3<Float> = c0 * a.w[0] + c1 * a.w[1]
+        let p23: SIMD3<Float> = c2 * a.w[2] + c3 * a.w[3]
+        p = p01 + p23
+        let d01: SIMD3<Float> = c0 * a.dw[0] + c1 * a.dw[1]
+        let d23: SIMD3<Float> = c2 * a.dw[2] + c3 * a.dw[3]
+        d = d01 + d23
+    }
+
+    /// One vertex of the dense mesh, evaluated straight from the control points of the last `updatePhysics`.
+    /// Identical arithmetic to `evaluateSurfaceOnCPU()` — the sparkle emitter uses it when the sheet is built on
+    /// the GPU: a few dozen points per frame instead of 99 009 (`OSXMB --selftest` checks them against the mesh).
+    public func surfaceVertex(column: Int, row: Int) -> PackedWaveVertex {
+        let n = Self.gridSize
+        let c = min(max(column, 0), numU)
+        let r = min(max(row, 0), numV)
+        let a = alongSamples[c]
+        let b = acrossSamples[r]
+        var q0 = SIMD3<Float>.zero
+        var e0 = SIMD3<Float>.zero
+        var q1 = SIMD3<Float>.zero
+        var e1 = SIMD3<Float>.zero
+        var q2 = SIMD3<Float>.zero
+        var e2 = SIMD3<Float>.zero
+        var q3 = SIMD3<Float>.zero
+        var e3 = SIMD3<Float>.zero
+        lineCurve(b.span * n + a.span, a, &q0, &e0)
+        lineCurve((b.span + 1) * n + a.span, a, &q1, &e1)
+        lineCurve((b.span + 2) * n + a.span, a, &q2, &e2)
+        lineCurve((b.span + 3) * n + a.span, a, &q3, &e3)
+
+        let p01: SIMD3<Float> = q0 * b.w[0] + q1 * b.w[1]
+        let p23: SIMD3<Float> = q2 * b.w[2] + q3 * b.w[3]
+        let pos: SIMD3<Float> = p01 + p23
+        let t01: SIMD3<Float> = q0 * b.dw[0] + q1 * b.dw[1]
+        let t23: SIMD3<Float> = q2 * b.dw[2] + q3 * b.dw[3]
+        let dAcross: SIMD3<Float> = t01 + t23
+        let s01: SIMD3<Float> = e0 * b.w[0] + e1 * b.w[1]
+        let s23: SIMD3<Float> = e2 * b.w[2] + e3 * b.w[3]
+        let dAlong: SIMD3<Float> = s01 + s23
+        let normal: SIMD3<Float> = simd_cross(dAcross, dAlong) * Self.normalScale
+
+        return PackedWaveVertex(
+            px: pos.x * projection.scaleX,
+            py: pos.y * projection.scaleY,
+            pz: pos.z * projection.zA + projection.zB,
+            pw: -pos.z,
+            nx: normal.x,
+            ny: normal.y,
+            nz: normal.z,
+            nw: pos.z,
+            u: acrossCoord[r],
+            v: acrossFade[r] * Self.sheetRadiance * alongFade[c],
+            vx: pos.x,
+            vy: pos.y
+        )
+    }
+}
+
+// MARK: - Sparkle Surface Source
+
+/// A wave surface the sparkle emitter can sample. The dense mesh (`vertices`) and the analytic point evaluation
+/// (`surfaceVertex(column:row:)`) are the same surface: while the GPU builds the 99 009-vertex sheet, the emitter
+/// still needs a few dozen positions per frame on the CPU, and evaluating them one by one is ~100× cheaper than
+/// building the whole mesh there.
+public protocol XMBWaveSurfaceSource {
+    /// Vertices along a line (`numU + 1`) and across the lines (`numV + 1`).
+    var surfaceColumnCount: Int { get }
+    var surfaceRowCount: Int { get }
+    /// Vertex `(column, row)`, row-major — exactly `vertices[row × surfaceColumnCount + column]` on the CPU path.
+    func surfaceVertex(column: Int, row: Int) -> XMBSplineSimulator.PackedWaveVertex
+}
+
+extension XMBWaveSurfaceSource {
+    /// Vertices of the dense mesh (`513 × 193 = 99 009` in production).
+    public var surfaceVertexCount: Int { surfaceColumnCount * surfaceRowCount }
+
+    /// Flat row-major index → vertex: a random index keeps the distribution the dense array gave the emitter.
+    public func surfaceVertex(index: Int) -> XMBSplineSimulator.PackedWaveVertex {
+        surfaceVertex(column: index % surfaceColumnCount, row: index / surfaceColumnCount)
+    }
+}
+
+extension XMBSplineSimulator: XMBWaveSurfaceSource {
+    public var surfaceColumnCount: Int { numU + 1 }
+    public var surfaceRowCount: Int { numV + 1 }
+}
+
+// MARK: - GPU Surface Kernel Inputs (`XMBSurfaceGPU`)
+
+extension XMBSplineSimulator {
+    /// The static B-spline tables flattened for Metal: they depend only on the mesh resolution, so the kernel's
+    /// caller builds them once. `along*` are indexed by column (`numU + 1`), `across*` by row (`numV + 1`).
+    public struct SurfaceTables {
+        public var alongSpan: [UInt32]
+        public var alongW: [SIMD4<Float>]
+        public var alongDW: [SIMD4<Float>]
+        public var alongFade: [Float]
+        public var acrossSpan: [UInt32]
+        public var acrossW: [SIMD4<Float>]
+        public var acrossDW: [SIMD4<Float>]
+        public var acrossFade: [Float]
+        public var acrossCoord: [Float]
+    }
+
+    public func surfaceTables() -> SurfaceTables {
+        var alongSpan: [UInt32] = []
+        var alongW: [SIMD4<Float>] = []
+        var alongDW: [SIMD4<Float>] = []
+        alongSpan.reserveCapacity(alongSamples.count)
+        alongW.reserveCapacity(alongSamples.count)
+        alongDW.reserveCapacity(alongSamples.count)
+        for sample in alongSamples {
+            alongSpan.append(UInt32(sample.span))
+            alongW.append(sample.w)
+            alongDW.append(sample.dw)
+        }
+        var acrossSpan: [UInt32] = []
+        var acrossW: [SIMD4<Float>] = []
+        var acrossDW: [SIMD4<Float>] = []
+        acrossSpan.reserveCapacity(acrossSamples.count)
+        acrossW.reserveCapacity(acrossSamples.count)
+        acrossDW.reserveCapacity(acrossSamples.count)
+        for sample in acrossSamples {
+            acrossSpan.append(UInt32(sample.span))
+            acrossW.append(sample.w)
+            acrossDW.append(sample.dw)
+        }
+        return SurfaceTables(
+            alongSpan: alongSpan,
+            alongW: alongW,
+            alongDW: alongDW,
+            alongFade: alongFade,
+            acrossSpan: acrossSpan,
+            acrossW: acrossW,
+            acrossDW: acrossDW,
+            acrossFade: acrossFade,
+            acrossCoord: acrossCoord
+        )
+    }
+
+    /// The sheet's 361 view-space control points of the last `updatePhysics`, uploaded to the GPU kernel (5776 B).
+    public var surfaceControlPoints: [SIMD3<Float>] { viewCtrl }
+
+    /// Projection constants of the last `updatePhysics`.
+    public var surfaceProjection: SurfaceProjection { projection }
+
+    /// Control points per cloth line: the kernel's stride from a line to the next.
+    public static var surfaceLineStride: Int { gridSize }
+    /// Normal multiplier (`cross(dP/dacross, dP/dalong) × 112`) and sheet radiance (`oldcrd.y` scale).
+    public static var surfaceNormalScale: Float { normalScale }
+    public static var surfaceSheetRadiance: Float { sheetRadiance }
 }
 
 // MARK: - Headless Self-Test (`OSXMB --selftest`)

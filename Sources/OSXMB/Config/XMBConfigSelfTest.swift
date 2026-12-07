@@ -933,10 +933,10 @@ public enum XMBConfigSelfTest {
                 + "\(String(format: "%.3f", 1.0 + 2.0 * Drift.maxStrength)), and the schedule ignores the setting."
         }
 
-        // 21. Measured per-frame CPU cost of the wave pipeline + a checksum of the geometry it produces.
-        //     Timings are printed, never asserted (a shared CI runner varies); the checksum is what proves that an
-        //     optimization left the waves bit-identical between two runs of the same runner, and the determinism check
-        //     below proves the checksum does not depend on anything but the code.
+        // 21. Measured per-frame CPU cost of the wave pipeline on both paths + a checksum of the geometry it
+        //     produces. Timings are printed, never asserted (a shared CI runner varies); the checksum is what proves
+        //     that an optimization left the waves bit-identical between two runs of the same runner, and the
+        //     determinism check below proves the checksum does not depend on anything but the code.
         var wavePerfNote: String?
         do {
             /// Average wall time of `body` over `iterations`, in milliseconds.
@@ -949,13 +949,7 @@ public enum XMBConfigSelfTest {
             }
             /// FNV-1a over the raw bytes of the produced vertices.
             func checksum(of sim: XMBSplineSimulator) -> UInt64 {
-                var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-                sim.vertices.withUnsafeBytes { raw in
-                    for byte in raw {
-                        hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
-                    }
-                }
-                return hash
+                sim.vertices.withUnsafeBytes { Self.fnv1a($0) }
             }
             /// A production-mesh simulator advanced by `frames` fixed 60 Hz frames under the default parameters.
             func runProductionSim(frames: Int) -> XMBSplineSimulator {
@@ -972,10 +966,38 @@ public enum XMBConfigSelfTest {
             let sim = runProductionSim(frames: warmUp)
             let params = XMBResolvedParams()
             let vertexCount = sim.vertices.count
-            let updateMs = measure(measured) {
+            // The CPU fallback: cloth physics + the dense 99 009-vertex sheet in one call
+            let cpuSurfaceMs = measure(measured) {
                 sim.update(time: 0.0, dt: 1.0 / 60.0, aspect: 16.0 / 9.0, params: params)
             }
             let digest = checksum(of: sim)
+
+            // The GPU path: the CPU stops after the physics and hands the kernel 361 control points (5776 bytes)
+            let physicsMs = measure(measured) {
+                sim.updatePhysics(time: 0.0, dt: 1.0 / 60.0, aspect: 16.0 / 9.0, params: params)
+            }
+            let ctrlCount = sim.surfaceControlPoints.count
+            let ctrlBytes = ctrlCount * MemoryLayout<SIMD4<Float>>.stride
+            let ctrlDestination = UnsafeMutableRawPointer.allocate(byteCount: ctrlBytes, alignment: 16)
+            defer { ctrlDestination.deallocate() }
+            var ctrlUpload = Array(repeating: SIMD4<Float>.zero, count: ctrlCount)
+            let uploadMs = measure(measured) {
+                let points = sim.surfaceControlPoints
+                for i in 0..<points.count {
+                    ctrlUpload[i] = SIMD4<Float>(points[i], 0.0)
+                }
+                ctrlUpload.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        ctrlDestination.copyMemory(from: base, byteCount: ctrlBytes)
+                    }
+                }
+            }
+            // Sparkles while the sheet lives on the GPU: ~30 spawns per frame, up to 7 surface points each
+            let spawnMs = measure(measured) {
+                for i in 0..<200 {
+                    _ = sim.surfaceVertex(index: (i * 7919) % vertexCount)
+                }
+            }
 
             // The upload copy of the whole vertex buffer, once per frame
             let bytes = vertexCount * MemoryLayout<XMBSplineSimulator.PackedWaveVertex>.stride
@@ -1014,19 +1036,131 @@ public enum XMBConfigSelfTest {
                 + "vs 0x\(String(again, radix: 16)) after the same \(warmUp + measured) frames")
 
             wavePerfNote = String(
-                format: "Wave perf: %d×%d mesh (%d vertices) per 60 Hz frame — surface update %.2f ms, vertex copy "
-                    + "%.2f ms (%d KB), theme frame %.3f ms (calendar resolve %.3f ms); total %.2f ms of the 16.67 ms "
-                    + "budget, geometry digest 0x%016llx.",
-                sim.numU, sim.numV, vertexCount, updateMs, copyMs, bytes / 1024, themeFrameMs, resolveMs,
-                updateMs + copyMs + themeFrameMs, digest
+                format: "Wave perf: %d×%d mesh (%d vertices) per 60 Hz frame — GPU surface path %.2f ms (physics "
+                    + "%.2f + control points %.2f + sparkle points %.2f), CPU fallback %.2f ms (dense surface %.2f "
+                    + "+ vertex copy %.2f of %d KB), theme frame %.3f ms (calendar resolve %.3f ms); budget 16.67 ms, "
+                    + "geometry digest 0x%016llx.",
+                sim.numU, sim.numV, vertexCount,
+                physicsMs + uploadMs + spawnMs, physicsMs, uploadMs, spawnMs,
+                cpuSurfaceMs + copyMs, cpuSurfaceMs, copyMs, bytes / 1024,
+                themeFrameMs, resolveMs, digest
             )
         }
 
-        // 22. Metal probe: can a GPU code path be verified on this machine at all? Printed as a notice, never
-        //     asserted — a runner without a usable GPU must not fail the build.
-        var metalProbeNote: String?
+        // 22. GPU surface evaluation: the `wave_surface` kernel must build the same sheet as the CPU, and the
+        //     analytic point evaluation the sparkle emitter uses must match the dense mesh bit for bit. Asserted
+        //     only where a Metal device and the kernel exist — a runner without a GPU must not fail the build, it
+        //     prints what it could not check.
+        var gpuSurfaceNote: String?
         do {
-            metalProbeNote = metalProbe()
+            typealias Vertex = XMBSplineSimulator.PackedWaveVertex
+            let sim = XMBSplineSimulator()
+            let params = XMBResolvedParams()
+            for _ in 0..<30 {
+                sim.update(time: 0.0, dt: 1.0 / 60.0, aspect: 16.0 / 9.0, params: params)
+            }
+            let cpu = sim.vertices
+            let cpuDigest = cpu.withUnsafeBytes { Self.fnv1a($0) }
+
+            /// Relative difference of one float; the denominator never drops below 1, so zeros are covered too.
+            func rel(_ a: Float, _ b: Float) -> Float {
+                abs(a - b) / max(max(abs(a), abs(b)), 1.0)
+            }
+            /// Largest relative difference over the 12 floats of a packed vertex.
+            func worstRelative(_ a: Vertex, _ b: Vertex) -> Float {
+                let position = max(max(rel(a.px, b.px), rel(a.py, b.py)), max(rel(a.pz, b.pz), rel(a.pw, b.pw)))
+                let normal = max(max(rel(a.nx, b.nx), rel(a.ny, b.ny)), max(rel(a.nz, b.nz), rel(a.nw, b.nw)))
+                let coords = max(max(rel(a.u, b.u), rel(a.v, b.v)), max(rel(a.vx, b.vx), rel(a.vy, b.vy)))
+                return max(max(position, normal), coords)
+            }
+            /// Bit-for-bit equality: a packed vertex is 12 floats with no padding (48 bytes, `static_assert` in
+            /// `XMBShaders.msl`), so comparing the bytes compares every field exactly.
+            func bitIdentical(_ a: Vertex, _ b: Vertex) -> Bool {
+                var x = a
+                var y = b
+                return withUnsafeBytes(of: &x) { rx in
+                    withUnsafeBytes(of: &y) { ry in rx.elementsEqual(ry) }
+                }
+            }
+
+            // (a) The sparkle emitter's path: one vertex at a time, straight from the control points
+            let samples = 2000
+            var exact = 0
+            var worstAnalytic: Float = 0
+            var rng: UInt64 = 0x584D_4253_5552_4647    // "XMBSURFG"
+            for _ in 0..<samples {
+                rng ^= rng << 13
+                rng ^= rng >> 7
+                rng ^= rng << 17
+                let idx = Int(rng % UInt64(cpu.count))
+                let v = sim.surfaceVertex(index: idx)
+                if bitIdentical(v, cpu[idx]) { exact += 1 }
+                worstAnalytic = max(worstAnalytic, worstRelative(v, cpu[idx]))
+            }
+            check(exact == samples,
+                  "the analytic wave surface point is not the dense mesh vertex: \(exact)/\(samples) bit-identical, "
+                + "worst relative difference \(worstAnalytic)")
+            check(MemoryLayout<XMBSurfaceGPU.Args>.stride == 48,
+                  "XMBSurfaceGPU.Args is \(MemoryLayout<XMBSurfaceGPU.Args>.stride) bytes, the shader's SurfaceArgs "
+                + "must be 48")
+
+            // (b) The kernel over every vertex of the same frame, against the CPU mesh
+            var note = "GPU surface: no Metal device here — the CPU keeps evaluating the sheet."
+            if let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() {
+                let bytes = cpu.count * MemoryLayout<Vertex>.stride
+                do {
+                    guard let url = XMBResourceLocator.shaderSourceURL(),
+                          let source = try? String(contentsOf: url, encoding: .utf8) else {
+                        throw NSError(domain: "osxmb", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey: "no shader source in the bundle"])
+                    }
+                    // `makeLibrary` / `makeComputePipelineState` throw instead of returning nil, so they stay out
+                    // of the guard; only the truly optional calls are bound there
+                    let library = try device.makeLibrary(source: source, options: nil)
+                    guard let surface = XMBSurfaceGPU(device: device, library: library, simulator: sim,
+                                                      framesInFlight: 1),
+                          let out = device.makeBuffer(length: bytes, options: .storageModeShared),
+                          let command = queue.makeCommandBuffer(),
+                          surface.encode(commandBuffer: command, slot: 0, simulator: sim, output: out) else {
+                        throw NSError(domain: "osxmb", code: 2,
+                                      userInfo: [NSLocalizedDescriptionKey: "no wave_surface pipeline or buffer"])
+                    }
+                    command.commit()
+                    command.waitUntilCompleted()
+                    guard command.status == .completed else {
+                        throw NSError(domain: "osxmb", code: 3,
+                                      userInfo: [NSLocalizedDescriptionKey: "the kernel did not complete"])
+                    }
+                    guard let contents = out.contents() else {
+                        throw NSError(domain: "osxmb", code: 4,
+                                      userInfo: [NSLocalizedDescriptionKey: "the vertex buffer has no contents"])
+                    }
+                    let gpu = contents.bindMemory(to: Vertex.self, capacity: cpu.count)
+                    var bitExact = 0
+                    var worst: Float = 0
+                    for i in 0..<cpu.count {
+                        let g = gpu[i]
+                        if bitIdentical(g, cpu[i]) { bitExact += 1 }
+                        worst = max(worst, worstRelative(g, cpu[i]))
+                    }
+                    let gpuDigest = Self.fnv1a(UnsafeRawBufferPointer(start: contents, count: bytes))
+                    // Float32 has ~7 significant digits: a different term pairing would show up as 1e-3 or worse,
+                    // a contracted multiply-add as ~1e-7. 1e-5 keeps both readings possible and fails on a real bug.
+                    check(worst < 1e-5,
+                          "the GPU wave surface is not the CPU wave surface: worst relative difference \(worst) "
+                        + "over \(cpu.count) vertices")
+                    note = String(
+                        format: "GPU surface: %@ evaluates all %d vertices per frame — worst relative difference vs "
+                            + "the CPU mesh %.2e, %d/%d bit-identical, digest 0x%016llx vs CPU 0x%016llx; the "
+                            + "analytic sparkle points are %d/%d bit-identical.",
+                        device.name, cpu.count, worst, bitExact, cpu.count, gpuDigest, cpuDigest, exact, samples
+                    )
+                } catch {
+                    note = "GPU surface: \(device.name) is there but the kernel could not run "
+                        + "(\(error.localizedDescription)) — the CPU keeps evaluating the sheet."
+                }
+            }
+            gpuSurfaceNote = note
         }
 
         if failures.isEmpty {
@@ -1050,8 +1184,8 @@ public enum XMBConfigSelfTest {
                 print(note)
             }
             // GitHub keeps only about a dozen annotations per check run, so related lines are joined into one:
-            // otherwise the oldest notices (Firmware wave) and the newest (Metal probe) silently disappear.
-            for group in [[waveDriftNote, waveDriftSettingNote], [wavePerfNote, metalProbeNote]] {
+            // otherwise the oldest notices (Firmware wave) and the newest (GPU surface) silently disappear.
+            for group in [[waveDriftNote, waveDriftSettingNote], [wavePerfNote, gpuSurfaceNote]] {
                 let lines = group.compactMap { $0 }
                 if !lines.isEmpty {
                     print(lines.joined(separator: " "))
@@ -1172,67 +1306,17 @@ public enum XMBConfigSelfTest {
             return true
         }
     }
-    // MARK: - Metal Probe
 
-    /// Can this machine create a Metal device, compile a kernel at runtime, run it and read the result back? A GPU port
-    /// of the wave surface evaluation can only be verified numerically where all four work, so the answer is printed
-    /// and never asserted.
-    private static func metalProbe() -> String {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            return "Metal probe: no device — MTLCreateSystemDefaultDevice() returned nil, so a GPU path cannot be "
-                + "verified on this runner."
+    // MARK: - Geometry Digest
+
+    /// FNV-1a over raw bytes: the digest the `Wave perf` and `GPU surface` notices print. Printed, never asserted
+    /// across machines (libm and the GPU's fused multiply-add differ per architecture) — it identifies a run of the
+    /// same runner, and here it tells the CPU mesh and the GPU mesh of one machine apart.
+    private static func fnv1a(_ raw: UnsafeRawBufferPointer) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in raw {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
         }
-        let source = """
-        #include <metal_stdlib>
-        using namespace metal;
-        kernel void osxmb_probe(device float4 *out, constant float4 &scale, uint id [[thread_position_in_grid]]) {
-            out[id] = float4(float(id), float(id) * 2.0, float(id) * 3.0, 1.0) * scale;
-        }
-        """
-        do {
-            // `makeLibrary` / `makeComputePipelineState` throw instead of returning nil, so they stay out of the guard
-            let library = try device.makeLibrary(source: source, options: nil)
-            guard let function = library.makeFunction(name: "osxmb_probe") else {
-                return "Metal probe: \(device.name) compiled the source but has no function osxmb_probe."
-            }
-            let pipeline = try device.makeComputePipelineState(function: function)
-            guard let queue = device.makeCommandQueue(),
-                  let buffer = device.makeBuffer(
-                    length: 64 * MemoryLayout<SIMD4<Float>>.stride,
-                    options: .storageModeShared
-                  ),
-                  let command = queue.makeCommandBuffer(),
-                  let encoder = command.makeComputeCommandEncoder() else {
-                return "Metal probe: \(device.name) answered, but a queue / buffer / command encoder could not be "
-                    + "created."
-            }
-            var scale = SIMD4<Float>(2.0, 2.0, 2.0, 2.0)
-            encoder.setComputePipelineState(pipeline)
-            encoder.setBuffer(buffer, offset: 0, index: 0)
-            encoder.setBytes(&scale, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
-            encoder.dispatchThreads(
-                MTLSize(width: 64, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 16, height: 1, depth: 1)
-            )
-            encoder.endEncoding()
-            command.commit()
-            command.waitUntilCompleted()
-            let ran = command.status == .completed
-            let values = buffer.contents().bindMemory(to: SIMD4<Float>.self, capacity: 64)
-            var exact = ran
-            for i in 0..<64 where values[i] != SIMD4<Float>(Float(i) * 2.0, Float(i) * 4.0, Float(i) * 6.0, 2.0) {
-                exact = false
-            }
-            let family = device.supportsFamily(.apple1) ? "apple1"
-                : (device.supportsFamily(.mac2) ? "mac2" : "other")
-            let verdict = exact ? "a GPU surface evaluation can be verified here"
-                : "the GPU readback is wrong, so a GPU port stays unverifiable here"
-            return "Metal probe: \(device.name) (\(device.isLowPower ? "integrated" : "discrete"), \(family), "
-                + "max buffer \(device.maxBufferLength / (1024 * 1024)) MB) — runtime kernel \(ran ? "ran" : "FAILED"), "
-                + "readback \(exact ? "exact" : "WRONG"): \(verdict)."
-        } catch {
-            return "Metal probe: \(device.name) is there, but compiling the probe kernel threw "
-                + "\(error.localizedDescription)."
-        }
+        return hash
     }
 }

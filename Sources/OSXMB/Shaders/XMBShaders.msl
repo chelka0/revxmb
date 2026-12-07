@@ -43,6 +43,17 @@ struct WaveVertex {
     float4 oldcrd;          // .xy = `oldcrd` (`x` = width [0..1] for 408 silk threads, `y` = envelope), .zw = viewXY
 };
 
+struct SurfaceArgs {
+    uint cols;          // Vertices along a line (`numU + 1`)
+    uint rows;          // Vertices across the lines (`numV + 1`)
+    uint lineStride;    // Control points per cloth line (`gridSize`, 19)
+    float normalScale;  // `XMBSplineSimulator.normalScale` (112)
+    float4 proj;        // x = focal length in x, y = focal length in y, z = `zA`, w = `zB`
+    float2 sheet;       // x = `sheetRadiance` (1.25), y = reserved
+};
+
+// Per-frame arguments of the `wave_surface` compute kernel (the CPU uploads the cloth's 361 control points and
+// these constants; the tables of B-spline samples are built once — `XMBSurfaceGPU`).
 struct WaveUniforms {
     float4 hgradLeft;       // `LinesController.vpo` _Colour3 (`BACKGROUND.mnu` 3 RGB)
     float4 hgradRight;      // `LinesController.vpo` _Colour4 (`BACKGROUND.mnu` 4 RGB)
@@ -131,6 +142,7 @@ static_assert(sizeof(PostUniforms) == 80, "PostUniforms must stay 80 bytes (Swif
 static_assert(sizeof(LifecycleUniforms) == 16, "LifecycleUniforms must stay 16 bytes (Swift MetalLifecycleUniforms)");
 static_assert(sizeof(BlurKernelUniforms) == 272, "BlurKernelUniforms must stay 272 bytes (Swift MetalBlurKernel)");
 static_assert(sizeof(WaveVertex) == 48, "WaveVertex must stay 48 bytes (Swift PackedWaveVertex)");
+static_assert(sizeof(SurfaceArgs) == 48, "SurfaceArgs must stay 48 bytes (Swift XMBSurfaceGPU.Args)");
 static_assert(sizeof(ParticleInstance) == 48, "ParticleInstance must stay 48 bytes (Swift PackedParticleInstance)");
 
 // ----------------------------------------------------------------------------
@@ -473,6 +485,90 @@ vertex WaveVarying wave_vertex(
     float ndcX = clipPos.x / max(clipPos.w, 1e-4);
     out.screenX = saturate(ndcX * 0.5 + 0.5);
     return out;
+}
+
+// ----------------------------------------------------------------------------
+// Wave surface evaluation (compute): the dense B-spline sheet, one thread per vertex.
+//
+// The CPU keeps the firmware cloth physics — a 19 × 19 lattice stepped at a fixed 60 Hz — and uploads its 361
+// view-space control points (5776 bytes). This kernel turns them into the `513 × 193` packed vertex buffer the
+// wave pass draws, doing exactly what `XMBSplineSimulator.evaluateSurfaceOnCPU()` did on the CPU: the cubic B-spline
+// along each control line, the cubic B-spline across the lines, the unnormalized normal
+// `cross(dP/dacross, dP/dalong) × 112`, and the console's `glFrustum` projection. The four basis terms are paired
+// the same way — `(c0·w0 + c1·w1) + (c2·w2 + c3·w3)` — so the two paths differ only where the GPU contracts a
+// multiply-add; `OSXMB --selftest` measures that difference over all 99 009 vertices (notice `GPU surface`).
+// ----------------------------------------------------------------------------
+// Point and derivative of one control line's curve: four control points from `base`, paired as on the CPU.
+// The points arrive widened to `float4` (16-byte aligned loads); `.w` is padding the CPU writes as zero.
+static inline void surface_line_point(
+    constant float4 *ctrl,
+    uint base,
+    float4 w,
+    float4 dw,
+    thread float3 &p,
+    thread float3 &d
+) {
+    const float3 c0 = ctrl[base].xyz;
+    const float3 c1 = ctrl[base + 1u].xyz;
+    const float3 c2 = ctrl[base + 2u].xyz;
+    const float3 c3 = ctrl[base + 3u].xyz;
+    const float3 p01 = c0 * w.x + c1 * w.y;
+    const float3 p23 = c2 * w.z + c3 * w.w;
+    p = p01 + p23;
+    const float3 d01 = c0 * dw.x + c1 * dw.y;
+    const float3 d23 = c2 * dw.z + c3 * dw.w;
+    d = d01 + d23;
+}
+
+kernel void wave_surface(
+    device WaveVertex *verts [[buffer(0)]],
+    constant SurfaceArgs &args [[buffer(1)]],
+    constant float4 *ctrl [[buffer(2)]],
+    constant uint *alongSpan [[buffer(3)]],
+    constant float4 *alongW [[buffer(4)]],
+    constant float4 *alongDW [[buffer(5)]],
+    constant float *alongFade [[buffer(6)]],
+    constant uint *acrossSpan [[buffer(7)]],
+    constant float4 *acrossW [[buffer(8)]],
+    constant float4 *acrossDW [[buffer(9)]],
+    constant float *acrossFade [[buffer(10)]],
+    constant float *acrossCoord [[buffer(11)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= args.cols || r >= args.rows) { return; }
+
+    const uint aSpan = alongSpan[c];
+    const float4 aw = alongW[c];
+    const float4 adw = alongDW[c];
+    const float4 bw = acrossW[r];
+    const float4 bdw = acrossDW[r];
+    const uint first = acrossSpan[r] * args.lineStride + aSpan;
+
+    // The four control lines this row blends: their curve points (`q`) and derivatives (`e`) along the sheet
+    float3 q0, e0, q1, e1, q2, e2, q3, e3;
+    surface_line_point(ctrl, first, aw, adw, q0, e0);
+    surface_line_point(ctrl, first + args.lineStride, aw, adw, q1, e1);
+    surface_line_point(ctrl, first + 2u * args.lineStride, aw, adw, q2, e2);
+    surface_line_point(ctrl, first + 3u * args.lineStride, aw, adw, q3, e3);
+
+    const float3 p01 = q0 * bw.x + q1 * bw.y;
+    const float3 p23 = q2 * bw.z + q3 * bw.w;
+    const float3 pos = p01 + p23;
+    const float3 t01 = q0 * bdw.x + q1 * bdw.y;
+    const float3 t23 = q2 * bdw.z + q3 * bdw.w;
+    const float3 dAcross = t01 + t23;
+    const float3 s01 = e0 * bw.x + e1 * bw.y;
+    const float3 s23 = e2 * bw.z + e3 * bw.w;
+    const float3 dAlong = s01 + s23;
+    const float3 normal = cross(dAcross, dAlong) * args.normalScale;
+
+    WaveVertex v;
+    v.oldpos = float4(pos.x * args.proj.x, pos.y * args.proj.y, pos.z * args.proj.z + args.proj.w, -pos.z);
+    v.oldnrm = float4(normal, pos.z);
+    v.oldcrd = float4(acrossCoord[r], acrossFade[r] * args.sheet.x * alongFade[c], pos.x, pos.y);
+    verts[r * args.cols + c] = v;
 }
 
 fragment float4 wave_fragment(

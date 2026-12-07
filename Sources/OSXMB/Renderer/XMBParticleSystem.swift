@@ -90,7 +90,7 @@ public final class XMBParticleSystem {
         let defaultParams = XMBResolvedParams()
         let defaultTuning = SparkleTuning()
         for i in 0..<maxParticles {
-            var p = makeSpawnedParticle(params: defaultParams, tuning: defaultTuning, splineVertices: nil, spawnCount: 0)
+            var p = makeSpawnedParticle(params: defaultParams, tuning: defaultTuning, surface: nil, spawnCount: 0)
             // Distribute initial ages & positions along a simulated warm-up interval so startup looks natural
             // (every block of `referenceCount` motes covers the whole lifecycle, exactly like the PS3 960-mote pool)
             let initAge = Float(i % Self.referenceCount) / Float(Self.referenceCount)
@@ -119,26 +119,28 @@ public final class XMBParticleSystem {
     private func makeSpawnedParticle(
         params: XMBResolvedParams,
         tuning t: SparkleTuning,
-        splineVertices: [XMBSplineSimulator.PackedWaveVertex]?,
+        surface: XMBWaveSurfaceSource?,
         spawnCount: Int
     ) -> ParticleState {
         var spawnPos: SIMD3<Float>
         var surfaceNormal = SIMD3<Float>(0.0, 1.0, 0.25)
 
-        let usableCount = min(spawnCount, splineVertices?.count ?? 0)
-        if let verts = splineVertices, usableCount > 0 {
+        let usableCount = min(spawnCount, surface?.surfaceVertexCount ?? 0)
+        if let surface = surface, usableCount > 0 {
             // The firmware sheet reaches well past both screen edges (about 40% of it is off-screen, as on the console):
-            // prefer a vertex inside the view so the sparkle density on screen stays as calibrated
+            // prefer a vertex inside the view so the sparkle density on screen stays as calibrated.
+            // A random index into the dense `513 × 193` mesh, evaluated one vertex at a time (`XMBWaveSurfaceSource`):
+            // while the surface itself is built on the GPU, the CPU never pays for the 99 009 vertices it does not need.
             var idx = Int(nextFloat01() * Float(usableCount - 1))
+            var v = surface.surfaceVertex(index: idx)
             for _ in 0..<6 {
-                let probe = verts[idx]
-                let w = probe.pw
-                if w > 0.1 && abs(probe.px) <= w * 1.05 && abs(probe.py) <= w * 1.05 {
+                let w = v.pw
+                if w > 0.1 && abs(v.px) <= w * 1.05 && abs(v.py) <= w * 1.05 {
                     break
                 }
                 idx = Int(nextFloat01() * Float(usableCount - 1))
+                v = surface.surfaceVertex(index: idx)
             }
-            let v = verts[idx]
             let rawN = SIMD3<Float>(v.nx, v.ny, v.nz)
             let nLen = simd_length(rawN)
             if nLen > 1e-5 {
@@ -221,24 +223,24 @@ public final class XMBParticleSystem {
         )
     }
 
+    /// Advances every mote. `surface` is the wave sheet the motes are born on (`nil` before the first frame).
     public func step(
         dt rawDt: Float,
         params: XMBResolvedParams,
         tuning t: SparkleTuning,
-        splineVertices: [XMBSplineSimulator.PackedWaveVertex],
-        spawnVertexCount: Int
+        surface: XMBWaveSurfaceSource?
     ) {
         // Paused (`dt == 0`): freeze every mote in place (no aging, drift or twinkle)
         let dt: Float = rawDt > 0.0 ? min(max(rawDt, 0.001), 0.05) : 0.0
         let densityCount = Int(Float(Self.referenceCount) * simd_clamp(t.density, 0.0, 2.0))
         let liveCount = max(0, min(maxParticles, densityCount))
-        let spawnCount = min(spawnVertexCount, splineVertices.count)
+        let spawnCount = surface?.surfaceVertexCount ?? 0
 
         // Motes that just became active (density raised) are respawned on the live wave with a short staggered
         // delay (negative age = invisible), so extra sparkles are born naturally instead of popping in mid-air.
         if liveCount > previousActiveCount {
             for i in previousActiveCount..<liveCount {
-                var fresh = makeSpawnedParticle(params: params, tuning: t, splineVertices: splineVertices, spawnCount: spawnCount)
+                var fresh = makeSpawnedParticle(params: params, tuning: t, surface: surface, spawnCount: spawnCount)
                 fresh.age = -nextFloat01() * 0.35
                 states[i] = fresh
             }
@@ -278,7 +280,7 @@ public final class XMBParticleSystem {
                 // Staggered birth of a freshly activated mote
                 s.age += s.ageRate * dt
                 if s.age >= 0.0 {
-                    s = makeSpawnedParticle(params: params, tuning: t, splineVertices: splineVertices, spawnCount: spawnCount)
+                    s = makeSpawnedParticle(params: params, tuning: t, surface: surface, spawnCount: spawnCount)
                 }
                 states[i] = s
                 gpuInstances[i].alpha = 0.0
@@ -288,7 +290,7 @@ public final class XMBParticleSystem {
             s.age += s.ageRate * dt
 
             if s.age >= 1.0 {
-                s = makeSpawnedParticle(params: params, tuning: t, splineVertices: splineVertices, spawnCount: spawnCount)
+                s = makeSpawnedParticle(params: params, tuning: t, surface: surface, spawnCount: spawnCount)
             }
 
             // Advance per-particle harmonic phase (`particles.elf 0x070a4..0x070e4`: multipliers `0.37`, `0.17`, `0.31` * `2π`)
