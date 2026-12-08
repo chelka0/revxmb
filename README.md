@@ -175,7 +175,8 @@ python3 scripts/extract_xmb_resources.py
 ├── configs/
 │   └── OG XMB.osxmb                           # Конфиг по умолчанию (файл пользователя, без изменений)
 ├── docs/
-│   └── CONFIG_REFERENCE.md                    # Справочник всех ключей *.osxmb (генерируется)
+│   ├── CONFIG_REFERENCE.md                    # Справочник всех ключей *.osxmb (генерируется)
+│   └── ROADMAP.md                             # Идеи развития: оптимизация обоев, реверс UI, инфраструктура
 └── scripts/
     ├── extract_xmb_resources.py               # Распаковщик QRCC/QRCF, TGA, DDS и .mnu из ps3_xmb_res.7z.*
     ├── make_placeholder_assets.py             # Синтетические заглушки вместо арта Sony (сборка без дампа)
