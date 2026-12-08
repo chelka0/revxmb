@@ -1030,6 +1030,17 @@ public enum XMBConfigSelfTest {
                 }
             }
 
+            // The sparkle step, which the CPU keeps on both paths: up to 1920 motes advanced per frame (harmonic
+            // turbulence, quaternion spin, birth on the surface one vertex at a time)
+            var particleMs = 0.0
+            do {
+                let sparkles = XMBParticleSystem(maxParticles: XMBParticleSystem.referenceCount * 2)
+                let sparkleTuning = XMBParticleSystem.SparkleTuning()
+                particleMs = measure(measured) {
+                    sparkles.step(dt: 1.0 / 60.0, params: params, tuning: sparkleTuning, surface: sim)
+                }
+            }
+
             // The geometry is a pure function of the code and the number of steps: the same digest twice
             let again = checksum(of: runProductionSim(frames: warmUp + measured))
             check(again == digest, "the wave geometry is not deterministic: 0x\(String(digest, radix: 16)) "
@@ -1038,12 +1049,12 @@ public enum XMBConfigSelfTest {
             wavePerfNote = String(
                 format: "Wave perf: %d×%d mesh (%d vertices) per 60 Hz frame — GPU surface path %.2f ms (physics "
                     + "%.2f + control points %.2f + sparkle points %.2f), CPU fallback %.2f ms (dense surface %.2f "
-                    + "+ vertex copy %.2f of %d KB), theme frame %.3f ms (calendar resolve %.3f ms); budget 16.67 ms, "
-                    + "geometry digest 0x%016llx.",
+                    + "+ vertex copy %.2f of %d KB); both paths also pay sparkles %.2f ms, theme frame %.3f ms "
+                    + "(calendar resolve %.3f ms); budget 16.67 ms, geometry digest 0x%016llx.",
                 sim.numU, sim.numV, vertexCount,
                 physicsMs + uploadMs + spawnMs, physicsMs, uploadMs, spawnMs,
                 cpuSurfaceMs + copyMs, cpuSurfaceMs, copyMs, bytes / 1024,
-                themeFrameMs, resolveMs, digest
+                particleMs, themeFrameMs, resolveMs, digest
             )
         }
 
