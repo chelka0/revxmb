@@ -277,17 +277,25 @@
 
 **Что не получилось и почему.** `git push` и любая запись через API в `revxmb` дают
 `403 Resource not accessible by integration`, хотя тот же токен свободно пишет в `osx-xmb`
-(проверено временным ярлыком). Это installation-токен приложения, выпущенный **до** того, как
-пользователь открыл приложению доступ к `revxmb`: список репозиториев у выданного токена фиксирован
-и задним числом не расширяется. Нужен новый токен — его выпускает Arena при переподключении GitHub
-или в новом сеансе.
+(проверено временным ярлыком). Диагностика по заголовкам ответа GitHub: токен приложения
+(`X-OAuth-Client-Id: Iv23lifFg4c9eT1T6hLC`, пустой `X-OAuth-Scopes`, текст ошибки про
+«integration»), срок жизни — `Github-Authentication-Token-Expiration: 2026-12-09 01:23:53 UTC`,
+то есть выпущен задолго до того, как пользователь открыл приложению доступ к `revxmb`.
+**Важно:** `GH_TOKEN` запечён в окружение песочницы при старте сеанса, поэтому тумблер
+переподключения GitHub внутри уже идущего сеанса токен не обновляет — доступ до него не доезжает,
+сколько раз ни переключай. Нужен новый сеанс (новое окружение → новый токен) либо пуш с машины
+пользователя из бандла. Перед пушем доступ к `revxmb` в любом случае проверяется зондом (шаг 2):
+возможно, доступ выдан не тому приложению — список установок виден пользователю на
+`https://github.com/settings/installations` (Repository access → добавить `revxmb` или All
+repositories).
 
 **Первые шаги новой сессии (по порядку).**
 
 1. `git rev-parse HEAD` и `git status --porcelain`: ожидается ветка `arena/b31c225d-osx-xmb`, чистое
-   дерево, HEAD — коммит «Publish the engine without Sony's artwork». Если дерево откатилось на
-   старый снимок (так уже случалось), сначала `git fetch origin && git reset --hard origin/<ветка>`;
-   **никогда** не запускать `git reflog expire` / `git gc --prune=now` до этой проверки.
+   дерево, HEAD — коммит с этим разделом §6 («Record the migration handoff for the next session» или
+   новее). Если дерево откатилось на старый снимок (так уже случалось), история есть в
+   `revxmb-scrubbed.bundle` в корне (`git clone revxmb-scrubbed.bundle restore`); **никогда** не
+   запускать `git reflog expire` / `git gc --prune=now` до этой проверки.
 2. Зонд на запись: `gh api -X POST repos/chelka0/revxmb/labels -f name=__probe__ -f color=ededed`
    и сразу `gh api -X DELETE repos/chelka0/revxmb/labels/__probe__`. Успех → доступ есть; снова
    `403 Resource not accessible by integration` → сказать пользователю, что приложению Arena не выдан
