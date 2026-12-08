@@ -130,7 +130,10 @@ jobs:
           PY
 
       - name: Package OSXMB.app.zip
-        if: steps.artwork.outputs.present == 'true'
+        # Always packaged: the binary does not depend on texture content, so a placeholder build is
+        # still a fully working engine — whoever has the original artwork locally can swap it into
+        # Contents/Resources/Resources/textures/ (see AGENTS.md §4.3). Releasing it as an original is
+        # what stays forbidden, so only the publish step below remains gated.
         run: |
           cd dist
           ditto -c -k --sequesterRsrc --keepParent OSXMB.app OSXMB-macOS-universal.zip
@@ -165,8 +168,10 @@ jobs:
           fi
 
       - name: Upload Actions Artifact
-        if: steps.artwork.outputs.present == 'true'
+        # Uploaded on every run so the build is downloadable without a release; the artifact name
+        # itself says whether the artwork inside is synthetic — a placeholder bundle must never be
+        # mistaken for the original look (swap the textures in locally before judging the visuals).
         uses: actions/upload-artifact@v4
         with:
-          name: OSXMB-macOS-universal
+          name: ${{ steps.artwork.outputs.present == 'true' && 'OSXMB-macOS-universal' || 'OSXMB-macOS-universal-synthetic-placeholders' }}
           path: dist/OSXMB-macOS-universal.zip

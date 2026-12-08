@@ -4,11 +4,31 @@ set -euo pipefail
 # ============================================================================
 # Build standalone native macOS application bundle: dist/OSXMB.app
 # Works on macOS Ventura (13.0)+ / Sonoma / Sequoia (Apple Silicon & Intel)
-# Requires only Xcode Command Line Tools (`xcode-select --install`) or Xcode.
+# Requires FULL Xcode (App Store or developer.apple.com), not just Command Line Tools: the SwiftUI
+# macros used by the configurator UI (@State and friends) do not expand without the SwiftUIMacros
+# plugin, which ships only inside Xcode ("xcode-select -p" must end in Xcode*.app/Contents/Developer).
 # ============================================================================
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+
+# 0. Fail early on a Command Line Tools toolchain: `swift build` would die deep inside SwiftUI with
+# "external macro implementation type 'SwiftUIMacros.StateMacro' could not be found", which reads like
+# broken code but is only the missing Xcode macro plugin. DEVELOPER_DIR overrides xcode-select.
+TOOLCHAIN_PATH="${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || true)}"
+if [[ "$TOOLCHAIN_PATH" != *Xcode*.app/Contents/Developer* ]]; then
+    echo "Error: the active toolchain is '${TOOLCHAIN_PATH:-none}' — Command Line Tools alone cannot" >&2
+    echo "expand the SwiftUI macros this app uses. Full Xcode is required." >&2
+    if ls -d /Applications/Xcode*.app >/dev/null 2>&1; then
+        echo "Xcode is installed but not selected. Run:" >&2
+        echo "  sudo xcode-select -s $(ls -d /Applications/Xcode*.app | head -1)/Contents/Developer" >&2
+    else
+        echo "Install Xcode (App Store), then:" >&2
+        echo "  sudo xcode-select -s /Applications/Xcode.app/Contents/Developer" >&2
+    fi
+    echo "(Non-standard Xcode location: prefix this script with DEVELOPER_DIR=/path/to/Xcode.app/Contents/Developer.)" >&2
+    exit 1
+fi
 
 APP_NAME="OSXMB"
 BUNDLE_ID="io.github.chelka0.osx-xmb"
