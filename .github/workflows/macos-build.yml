@@ -17,17 +17,41 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify PS3 XMB resource extraction script (only with the archives present)
+      - name: Resolve PS3 artwork (own dump, extracted files, or synthetic placeholders)
+        id: artwork
         run: |
-          # The original split archive is not distributed with the repository: the resources it yields are already
-          # committed in Sources/OSXMB/Resources, so the build and every check below work without it. Put
-          # ps3_xmb_res.7z.001 + .002 into the repository root to re-verify the extraction itself (also saves the
-          # `brew install sevenzip` and the 32 MB extraction on every run).
+          # Sony's raster artwork is not distributed with this repository. Three sources, best first:
+          #   1. ps3_xmb_res.7z.001 + .002 in the repository root -> scripts/extract_xmb_resources.py
+          #      (also verifies the QRCC/QRCF unpacker itself);
+          #   2. textures already extracted into Sources/OSXMB/Resources (a private working copy);
+          #   3. synthetic placeholders -> scripts/make_placeholder_assets.py, so the engine is still
+          #      compiled and self-tested here: cloth physics, the FFD lattice, the B-spline surface,
+          #      the wave_surface GPU kernel, the particle system and the config codec do not depend
+          #      on texture content. In that case the publishing steps are skipped on purpose — a
+          #      bundle built from placeholders is not the original look and must not be handed out
+          #      as if it were.
+          probe=(
+            Sources/OSXMB/Resources/textures/month_day/01.png
+            Sources/OSXMB/Resources/textures/lut/noise.png
+            Sources/OSXMB/Resources/textures/particles/point.png
+          )
+          have_artwork() {
+            local f
+            for f in "${probe[@]}"; do [[ -f "$f" ]] || return 1; done
+          }
           if [[ -f ps3_xmb_res.7z.001 && -f ps3_xmb_res.7z.002 ]]; then
             brew install sevenzip
             python3 scripts/extract_xmb_resources.py
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "PS3 artwork: extracted from the split archive in the repository root." >> "$GITHUB_STEP_SUMMARY"
+          elif have_artwork; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "PS3 artwork: using the textures already present in Sources/OSXMB/Resources." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "PS3 split archive not present — extraction check skipped, committed resources are used."
+            python3 scripts/make_placeholder_assets.py
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "PS3 artwork: **synthetic placeholders** (Sony artwork absent) — the engine is built" \
+                 "and self-tested, the zip/release steps are skipped." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Compile Universal2 Binary (arm64 + x86_64) & Build OSXMB.app
@@ -46,17 +70,24 @@ jobs:
           set -o pipefail
           dist/OSXMB.app/Contents/MacOS/OSXMB --selftest --default-config "configs/OG XMB.osxmb" 2>&1 | tee selftest.log | tee -a build.log
           plutil -lint dist/OSXMB.app/Contents/Info.plist | tee -a build.log
-          # Surface the measured numbers (firmware-wave statistics vs the console) as run annotations
+          # Surface the measured numbers (firmware-wave statistics vs the console) as run annotations.
+          # The prefix marks a run whose textures are synthetic, so a "Wallpapers: 24 of 24" line can
+          # never be mistaken for the original Sony artwork.
+          prefix=""
+          if [[ "${{ steps.artwork.outputs.present }}" != "true" ]]; then prefix="[synthetic placeholders] "; fi
           grep -E "self-test passed|Default config|Firmware wave|Wallpapers|Theme changes|Startup|Shutdown|Single instance|Wave drift|Wave perf|GPU surface" selftest.log | while IFS= read -r line; do
-            echo "::notice title=Self-test::${line}"
+            echo "::notice title=Self-test::${prefix}${line}"
           done
 
       - name: Validate Metal Shader Syntax & Bundle Integrity
+        env:
+          ARTWORK_PRESENT: ${{ steps.artwork.outputs.present }}
         run: |
           set -o pipefail
           python3 - <<'PY'
           from pathlib import Path
           import json
+          import os
           app = Path("dist/OSXMB.app/Contents")
           assert (app / "MacOS/OSXMB").is_file(), "Missing binary"
           assert (app / "Info.plist").is_file(), "Missing Info.plist"
@@ -67,7 +98,8 @@ jobs:
           assert len(pngs) == 35, f"Expected 35 PNG textures, got {len(pngs)}"
           for glow in ("light_up.png", "light_down.png"):
               assert (app / "Resources/Resources/textures/glow" / glow).is_file(), f"Missing day-wallpaper glow {glow}"
-          print(f"Verified OSXMB.app bundle: binary + Info.plist + XMBShaders.msl + 17 presets + {len(pngs)} PNG textures (2 day glows).")
+          artwork = "original Sony textures" if os.environ.get("ARTWORK_PRESENT") == "true" else "SYNTHETIC placeholders"
+          print(f"Verified OSXMB.app bundle: binary + Info.plist + XMBShaders.msl + 17 presets + {len(pngs)} PNG textures (2 day glows + 33 {artwork}).")
           PY
           swift - <<'SWIFT' 2>&1 | tee -a build.log
           import Foundation
@@ -98,12 +130,14 @@ jobs:
           PY
 
       - name: Package OSXMB.app.zip
+        if: steps.artwork.outputs.present == 'true'
         run: |
           cd dist
           ditto -c -k --sequesterRsrc --keepParent OSXMB.app OSXMB-macOS-universal.zip
           ls -lh OSXMB-macOS-universal.zip
 
       - name: Publish GitHub Pre-Release Asset & Commit Built Bundle to Branch
+        if: steps.artwork.outputs.present == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -131,6 +165,7 @@ jobs:
           fi
 
       - name: Upload Actions Artifact
+        if: steps.artwork.outputs.present == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: OSXMB-macOS-universal

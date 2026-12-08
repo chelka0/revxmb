@@ -8,3 +8,16 @@ build/
 *.xcodeproj/xcuserdata/
 __pycache__/
 *.pyc
+
+# Sony's raster artwork is not distributed with this repository: `scripts/extract_xmb_resources.py`
+# recreates it from a dump of your own console, `scripts/make_placeholder_assets.py` generates
+# synthetic stand-ins. Both write into the ignored paths below; only `textures/glow/*` (our own
+# artwork) and `presets.json` are tracked.
+Sources/OSXMB/Resources/textures/month_day/
+Sources/OSXMB/Resources/textures/month_night/
+Sources/OSXMB/Resources/textures/lut/
+Sources/OSXMB/Resources/textures/particles/
+ps3_xmb_res.7z.*
+
+# Built app bundles embed those textures, so they are artifacts, not source.
+release/
