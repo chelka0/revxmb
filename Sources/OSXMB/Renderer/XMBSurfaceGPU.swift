@@ -124,8 +124,11 @@ final class XMBSurfaceGPU {
     private static func upload<T>(device: MTLDevice, values: [T]) -> MTLBuffer? {
         guard !values.isEmpty else { return nil }
         let bytes = values.count * MemoryLayout<T>.stride
-        return values.withUnsafeBytes { raw in
-            device.makeBuffer(bytes: raw.baseAddress, length: bytes, options: .storageModeShared)
+        return values.withUnsafeBytes { raw -> MTLBuffer? in
+            // `baseAddress` is Optional even for a non-empty array; an absent one means there is
+            // nothing to upload, which is the same failure as `makeBuffer` returning nil.
+            guard let base = raw.baseAddress else { return nil }
+            return device.makeBuffer(bytes: base, length: bytes, options: .storageModeShared)
         }
     }
 
@@ -156,8 +159,9 @@ final class XMBSurfaceGPU {
         let ctrlBuf = ctrlBuffers[abs(slot) % ctrlBuffers.count]
         let bytes = ctrlUpload.count * MemoryLayout<SIMD4<Float>>.stride
         ctrlUpload.withUnsafeBytes { raw in
-            if let base = raw.baseAddress, let dst = ctrlBuf.contents() {
-                memcpy(dst, base, min(bytes, raw.count, ctrlBuf.length))
+            // `contents()` is non-Optional; only the source pointer needs the conditional binding.
+            if let base = raw.baseAddress {
+                memcpy(ctrlBuf.contents(), base, min(bytes, raw.count, ctrlBuf.length))
             }
         }
         let proj = simulator.surfaceProjection

@@ -1142,10 +1142,9 @@ public enum XMBConfigSelfTest {
                         throw NSError(domain: "osxmb", code: 3,
                                       userInfo: [NSLocalizedDescriptionKey: "the kernel did not complete"])
                     }
-                    guard let contents = out.contents() else {
-                        throw NSError(domain: "osxmb", code: 4,
-                                      userInfo: [NSLocalizedDescriptionKey: "the vertex buffer has no contents"])
-                    }
+                    // `contents()` is non-Optional for a buffer of non-zero length; the guard used to
+                    // read as a conditional binding and failed to type-check on the CI toolchain.
+                    let contents = out.contents()
                     let gpu = contents.bindMemory(to: Vertex.self, capacity: cpu.count)
                     var bitExact = 0
                     var worst: Float = 0
