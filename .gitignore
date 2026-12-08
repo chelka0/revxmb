@@ -21,3 +21,6 @@ ps3_xmb_res.7z.*
 
 # Built app bundles embed those textures, so they are artifacts, not source.
 release/
+
+# Recovery bundles of this repository's own history (session artifacts, never source).
+*.bundle
