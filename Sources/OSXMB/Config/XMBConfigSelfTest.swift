@@ -1146,24 +1146,57 @@ public enum XMBConfigSelfTest {
                     // read as a conditional binding and failed to type-check on the CI toolchain.
                     let contents = out.contents()
                     let gpu = contents.bindMemory(to: Vertex.self, capacity: cpu.count)
+                    // Per-component tolerances. Positions and texture coordinates: relative 1e-5 (the denominator
+                    // of `rel` floors at 1, so this bounds the absolute difference too); a re-paired term would show
+                    // 1e-3 and worse. The normal is special: `normalScale` = 112 multiplies the cross product, so the
+                    // multiply-add contraction difference between the MSL and the Swift compilers (a few ulps of O(1)
+                    // spline terms) arrives as ~1e-4 absolute — invisible in the lighting (|n| ~ 10..100) but fatal
+                    // for a pure relative bound, which is exactly what run 48134442960 measured (3.46e-4). A re-paired
+                    // derivative term would move the normal by 1e-2 and more, so 5e-4 still fails on a real bug.
+                    let normalAbsTolerance: Float = 5e-4
+                    func fields(_ g: Vertex, _ c: Vertex) -> [(name: String, gpu: Float, cpu: Float, normal: Bool)] {
+                        [("px", g.px, c.px, false), ("py", g.py, c.py, false), ("pz", g.pz, c.pz, false),
+                         ("pw", g.pw, c.pw, false), ("nx", g.nx, c.nx, true), ("ny", g.ny, c.ny, true),
+                         ("nz", g.nz, c.nz, true), ("nw", g.nw, c.nw, true), ("u", g.u, c.u, false),
+                         ("v", g.v, c.v, false), ("vx", g.vx, c.vx, false), ("vy", g.vy, c.vy, false)]
+                    }
                     var bitExact = 0
-                    var worst: Float = 0
+                    var worstRatio: Float = 0
+                    var worstField = ""
+                    var worstAt = 0
+                    var worstGpu: Float = 0
+                    var worstCpu: Float = 0
+                    var worstNormalAbs: Float = 0
                     for i in 0..<cpu.count {
                         let g = gpu[i]
-                        if bitIdentical(g, cpu[i]) { bitExact += 1 }
-                        worst = max(worst, worstRelative(g, cpu[i]))
+                        let c = cpu[i]
+                        if bitIdentical(g, c) { bitExact += 1 }
+                        for f in fields(g, c) {
+                            if f.normal { worstNormalAbs = max(worstNormalAbs, abs(f.gpu - f.cpu)) }
+                            let metric = f.normal ? abs(f.gpu - f.cpu) : rel(f.gpu, f.cpu)
+                            let ratio = metric / (f.normal ? normalAbsTolerance : 1e-5)
+                            if ratio > worstRatio {
+                                worstRatio = ratio
+                                worstField = f.name
+                                worstAt = i
+                                worstGpu = f.gpu
+                                worstCpu = f.cpu
+                            }
+                        }
                     }
                     let gpuDigest = Self.fnv1a(UnsafeRawBufferPointer(start: contents, count: bytes))
-                    // Float32 has ~7 significant digits: a different term pairing would show up as 1e-3 or worse,
-                    // a contracted multiply-add as ~1e-7. 1e-5 keeps both readings possible and fails on a real bug.
-                    check(worst < 1e-5,
-                          "the GPU wave surface is not the CPU wave surface: worst relative difference \(worst) "
-                        + "over \(cpu.count) vertices")
+                    check(worstRatio <= 1.0,
+                          "the GPU wave surface is not the CPU wave surface: worst \(String(format: "%.3g", worstRatio))× "
+                        + "tolerance over \(cpu.count) vertices, at vertex \(worstAt) field \(worstField) "
+                        + "(gpu \(worstGpu) vs cpu \(worstCpu)); positions/coords relative ≤ 1e-5, normal absolute "
+                        + "≤ \(normalAbsTolerance) (worst \(worstNormalAbs))")
                     note = String(
-                        format: "GPU surface: %@ evaluates all %d vertices per frame — worst relative difference vs "
-                            + "the CPU mesh %.2e, %d/%d bit-identical, digest 0x%016llx vs CPU 0x%016llx; the "
-                            + "analytic sparkle points are %d/%d bit-identical.",
-                        device.name, cpu.count, worst, bitExact, cpu.count, gpuDigest, cpuDigest, exact, samples
+                        format: "GPU surface: %@ evaluates all %d vertices per frame — worst %.3g× tolerance vs the "
+                            + "CPU mesh (positions/coords relative ≤ 1e-5, normal absolute ≤ 5e-4: worst %.2e), "
+                            + "%d/%d bit-identical, digest 0x%016llx vs CPU 0x%016llx; the analytic sparkle points "
+                            + "are %d/%d bit-identical.",
+                        device.name, cpu.count, worstRatio, worstNormalAbs, bitExact, cpu.count, gpuDigest,
+                        cpuDigest, exact, samples
                     )
                 } catch {
                     note = "GPU surface: \(device.name) is there but the kernel could not run "
