@@ -204,7 +204,12 @@ def extract_resource_zip(repo_root: Path, tmp_dir: Path) -> Path:
     part1 = repo_root / "ps3_xmb_res.7z.001"
     part2 = repo_root / "ps3_xmb_res.7z.002"
     if not part1.exists() or not part2.exists():
-        raise FileNotFoundError(f"Missing archive parts {part1} / {part2}")
+        raise FileNotFoundError(
+            f"Missing archive parts {part1} / {part2}.\n"
+            "The original PS3 split archive is not distributed with this repository (Sony's resources): put both "
+            "parts into the repository root to re-extract. The already-extracted assets are committed in "
+            "Sources/OSXMB/Resources, so building and running OSXMB does not need them."
+        )
 
     combined_7z = tmp_dir / "ps3_xmb_res.7z"
     with open(combined_7z, "wb") as out_f:

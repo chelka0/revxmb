@@ -57,13 +57,15 @@ swift run -c release OSXMB --window
 
 ## Повторная распаковка ресурсов из архива PS3 (опционально)
 
-Если нужно заново извлечь ресурсы из `ps3_xmb_res.7z.001` / `ps3_xmb_res.7z.002`:
+Самих архивов `ps3_xmb_res.7z.001` / `ps3_xmb_res.7z.002` **в репозитории нет** (это оригинальные ресурсы Sony, они не распространяются вместе с проектом) — всё извлечённое уже лежит в `Sources/OSXMB/Resources`, поэтому сборка работает без них. Если архивы у вас есть, положите оба файла в корень репозитория и запустите:
 
 ```bash
 # Через Homebrew sevenzip (или pip3 install py7zr)
 brew install sevenzip
 python3 scripts/extract_xmb_resources.py
 ```
+
+В CI этот шаг выполняется только при наличии архивов, иначе пропускается.
 
 Скрипт декомпрессирует `QRCC`/`QRCF` контейнеры `lines.qrc.ori` и `lines.qrc`, конвертирует оригинальные `TGA` и 32-битные `DDS` текстуры без потерь в `PNG` и собирает все `override/*/*.mnu` пресеты в `Sources/OSXMB/Resources/presets.json`.
 

@@ -17,10 +17,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify PS3 XMB resource extraction script
+      - name: Verify PS3 XMB resource extraction script (only with the archives present)
         run: |
-          brew install sevenzip
-          python3 scripts/extract_xmb_resources.py
+          # The original split archive is not distributed with the repository: the resources it yields are already
+          # committed in Sources/OSXMB/Resources, so the build and every check below work without it. Put
+          # ps3_xmb_res.7z.001 + .002 into the repository root to re-verify the extraction itself (also saves the
+          # `brew install sevenzip` and the 32 MB extraction on every run).
+          if [[ -f ps3_xmb_res.7z.001 && -f ps3_xmb_res.7z.002 ]]; then
+            brew install sevenzip
+            python3 scripts/extract_xmb_resources.py
+          else
+            echo "PS3 split archive not present — extraction check skipped, committed resources are used."
+          fi
 
       - name: Compile Universal2 Binary (arm64 + x86_64) & Build OSXMB.app
         id: build
